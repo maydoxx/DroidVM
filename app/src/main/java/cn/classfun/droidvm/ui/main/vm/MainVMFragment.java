@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import cn.classfun.droidvm.DroidVMApp;
 import cn.classfun.droidvm.R;
 import cn.classfun.droidvm.lib.daemon.ForegroundCallback;
+import cn.classfun.droidvm.lib.ui.MaterialMenu;
 import cn.classfun.droidvm.lib.store.vm.VMConfig;
 import cn.classfun.droidvm.lib.store.vm.VMState;
 import cn.classfun.droidvm.lib.store.vm.VMStore;
@@ -98,6 +99,13 @@ public final class MainVMFragment
     }
 
     @Override
+    protected void onPrepareItemMenu(@NonNull VMConfig config, @NonNull MaterialMenu menu) {
+        // droidvmd refuses to save a changed definition while the VM runs; the info page already
+        // offers Edit only for a stopped VM.
+        menu.setItemVisible(R.id.menu_vm_edit, adapter.stateOf(config.getId()) == VMState.STOPPED);
+    }
+
+    @Override
     protected boolean onMenuClicked(@NonNull VMConfig config, @NonNull MenuItem item) {
         var ctx = requireContext();
         var id = item.getItemId();
@@ -156,16 +164,9 @@ public final class MainVMFragment
         }
     }
 
-    private void deleteVM(@NonNull VMConfig config, boolean deleteDisks) {
-        var ctx = requireContext();
-        adapter.items.removeById(config.getId());
-        boolean saved = adapter.items.save(ctx);
-        refreshView();
-        VMDeletion.releaseDaemonAndMaybeDeleteDisks(ctx, config, deleteDisks, saved);
-    }
-
     private void confirmDeleteVM(@NonNull VMConfig config) {
-        VMDeletion.confirm(requireContext(), config,
-            deleteDisks -> deleteVM(config, deleteDisks));
+        VMDeletion.confirm(requireContext(), config, () -> {
+            if (isAdded()) refreshView();
+        });
     }
 }

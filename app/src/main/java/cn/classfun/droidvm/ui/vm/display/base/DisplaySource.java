@@ -30,6 +30,10 @@ public interface DisplaySource {
          */
         void onContentSize(int width, int height);
 
+        default void onDisplayGeometry(int width, int height, int rotation) {
+            onContentSize(width, height);
+        }
+
         /** Connection-level state for the status bar / connecting overlay. */
         void onStateChanged(@NonNull State state);
     }
@@ -64,5 +68,17 @@ public interface DisplaySource {
      * Default: no such channel, never called.
      */
     default void setCursorListener(java.util.function.BiConsumer<Integer, Integer> listener) {
+    }
+
+    /**
+     * Show the guest's picture turned this many quarter turns clockwise (0-3), without the guest
+     * knowing. A source that cannot turn it answers false and stays at 0. Main thread.
+     */
+    default boolean setQuarterTurns(int turns) {
+        return (turns & 3) == 0;
+    }
+
+    /** Told, on the main thread, when the source turns out unable to turn the picture after all. */
+    default void setOnQuarterTurnsRejected(java.util.function.Consumer<Integer> listener) {
     }
 }

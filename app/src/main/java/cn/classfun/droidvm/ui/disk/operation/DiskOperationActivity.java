@@ -36,18 +36,23 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.termux.terminal.TerminalSession;
 import com.termux.terminal.TerminalSessionClient;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.util.UUID;
 
 import cn.classfun.droidvm.R;
+import cn.classfun.droidvm.lib.daemon.DaemonConnection;
+import cn.classfun.droidvm.lib.daemon.DiskOperationClient;
+import cn.classfun.droidvm.lib.daemon.DiskDefaultsClient;
 import cn.classfun.droidvm.lib.store.disk.DiskConfig;
 import cn.classfun.droidvm.lib.store.disk.DiskStore;
+import cn.classfun.droidvm.lib.utils.CpuUtils;
 import cn.classfun.droidvm.lib.utils.RunUtils;
 import cn.classfun.droidvm.lib.ui.termux.SimpleTerminalSessionClient;
+import cn.classfun.droidvm.lib.ui.termux.TerminalSessionHelper;
 import cn.classfun.droidvm.lib.ui.termux.TerminalPanelView;
 import cn.classfun.droidvm.ui.disk.create.DiskCompress;
-import cn.classfun.droidvm.lib.store.vm.VMStore;
 import cn.classfun.droidvm.ui.disk.action.DiskDependencyUpdater;
 import cn.classfun.droidvm.ui.disk.tree.AttachmentCursors;
 import cn.classfun.droidvm.ui.disk.tree.CursorPlan;
@@ -74,6 +79,7 @@ public final class DiskOperationActivity extends AppCompatActivity {
     private MaterialButton btnCancel;
     private MaterialToolbar toolbar;
     private TerminalSession session;
+    private TerminalSessionHelper.SessionHandle sessionHandle;
     private boolean finished = false;
     private boolean postProcessing = false;
     private boolean autoFinish = false;
@@ -82,6 +88,8 @@ public final class DiskOperationActivity extends AppCompatActivity {
     private String taskAction = null;
     private DiskStore diskStore = null;
     private DiskConfig diskConfig = null;
+    private volatile DiskOperationClient nativeClient = null;
+    private volatile DiskOperationClient.Task nativeTask = null;
 
     private final TerminalSessionClient sessionClient = new SimpleTerminalSessionClient(this) {
         @Override
@@ -106,34 +114,6 @@ public final class DiskOperationActivity extends AppCompatActivity {
         var intent = new Intent(context, DiskOperationActivity.class);
         intent.putExtra(EXTRA_DISK_ID, diskId.toString());
         intent.putExtra(EXTRA_TASK_JSON, obj.toString());
-        return intent;
-    }
-
-    /**
-     * Intent that optimizes (and thereby decompresses) the qcow2 at
-     * {@code path} in place and returns {@code RESULT_OK} on success -- for
-     * launching via an {@code ActivityResultLauncher} so the caller can chain
-     * (e.g. start the VM once a crosvm-unreadable compressed image is fixed).
-     * Works without a registered {@link DiskConfig}, since a VM disk may point
-     * at an unregistered file.
-     */
-    @NonNull
-    public static Intent optimizeForResultIntent(
-        @NonNull Context context,
-        @NonNull String path,
-        @NonNull String name
-    ) {
-        var intent = new Intent(context, DiskOperationActivity.class);
-        try {
-            var obj = new JSONObject();
-            obj.put("action", "convert"); // no compress -> rewrites uncompressed
-            intent.putExtra(EXTRA_TASK_JSON, obj.toString());
-        } catch (Exception e) {
-            Log.e(TAG, "Failed to build optimize task", e);
-        }
-        intent.putExtra(EXTRA_DISK_PATH, path);
-        intent.putExtra(EXTRA_DISK_NAME, name);
-        intent.putExtra(EXTRA_AUTOFINISH, true);
         return intent;
     }
 
@@ -247,10 +227,10 @@ public final class DiskOperationActivity extends AppCompatActivity {
         terminalPanel = findViewById(R.id.terminal_panel);
         terminalPanel.setInteractive(false);
         btnCancel.setOnClickListener(v -> confirmCancel());
-        initialize();
+        initialize(savedInstanceState != null);
     }
 
-    private void initialize() {
+    private void initialize(boolean restored) {
         toolbar.setTitle(R.string.disk_operation_title);
         toolbar.setNavigationOnClickListener(v -> confirmFinish());
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
@@ -264,44 +244,73 @@ public final class DiskOperationActivity extends AppCompatActivity {
         var taskJsonStr = intent.getStringExtra(EXTRA_TASK_JSON);
         autoFinish = intent.getBooleanExtra(EXTRA_AUTOFINISH, false);
         successIntent = intent.getParcelableExtra(EXTRA_SUCCESS_INTENT, Intent.class);
+        // Recreation is not authorization for another disk mutation or a fresh default read.
+        if (restored) {
+            autoFinish = false;
+            showFailed(getString(R.string.disk_operation_native_unknown));
+            return;
+        }
         if (taskJsonStr == null) {
             Log.e(TAG, "Missing task JSON");
             finish();
             return;
         }
-        diskStore = new DiskStore();
-        diskStore.load(this);
-        final String diskPath;
-        final String diskName;
-        if (diskIdStr != null) {
-            diskConfig = diskStore.findById(UUID.fromString(diskIdStr));
-            if (diskConfig == null) {
-                Log.e(TAG, fmt("Disk not found: %s", diskIdStr));
-                finish();
-                return;
-            }
-            diskPath = diskConfig.getFullPath();
-            diskName = diskConfig.getName();
-        } else {
-            // Path mode: operate on the file directly (no DiskStore entry).
-            diskPath = intent.getStringExtra(EXTRA_DISK_PATH);
-            if (diskPath == null) {
-                Log.e(TAG, "Missing disk id and path");
-                finish();
-                return;
-            }
-            var name = intent.getStringExtra(EXTRA_DISK_NAME);
-            diskName = name != null ? name : basename(diskPath);
-        }
-        tvFilename.setText(diskName);
         tvStatus.setText(R.string.disk_operation_running);
         runOnPool(() -> {
+            final String diskPath;
+            final String diskName;
+            final java.util.Set<String> nativeActions;
+            final String cpuAffinity;
+            try {
+                // Registry and capability reads are RPCs: never on the main thread.
+                diskStore = DiskStore.loadForPlanning(getApplicationContext());
+                nativeActions = new DiskOperationClient(
+                    request -> DaemonConnection.getInstance().request(request)).actions();
+            } catch (Exception e) {
+                Log.e(TAG, "Cannot read disk registry or daemon capabilities", e);
+                runOnUiThread(() -> showFailed(getString(R.string.disk_info_load_failed)));
+                return;
+            }
+            // Freeze once for this new operation, before choosing native or legacy execution.
+            cpuAffinity = resolveCpuAffinity();
+            if (diskIdStr != null) {
+                diskConfig = diskStore.findById(UUID.fromString(diskIdStr));
+                if (diskConfig == null) {
+                    Log.e(TAG, fmt("Disk not found: %s", diskIdStr));
+                    runOnUiThread(this::finish);
+                    return;
+                }
+                diskPath = diskConfig.getFullPath();
+                diskName = diskConfig.getName();
+            } else {
+                // Path mode: only a new disk, which the daemon registers from its path.
+                diskPath = intent.getStringExtra(EXTRA_DISK_PATH);
+                if (diskPath == null) {
+                    Log.e(TAG, "Missing disk id and path");
+                    runOnUiThread(this::finish);
+                    return;
+                }
+                var name = intent.getStringExtra(EXTRA_DISK_NAME);
+                diskName = name != null ? name : basename(diskPath);
+            }
+            runOnUiThread(() -> tvFilename.setText(diskName));
+            // The daemon owns registered disks once it offers native operations: no su shell.
+            // A new disk is created and registered by the daemon from its path.
+            if (!nativeActions.isEmpty() && (diskConfig != null || isCreate(taskJsonStr))) {
+                runNative(taskJsonStr, diskPath, nativeActions, cpuAffinity);
+                return;
+            }
+            // Only creation may name a path: rewriting an unregistered file would bypass the
+            // daemon's leases and registry.
+            if (diskConfig == null && !isCreate(taskJsonStr)) {
+                runOnUiThread(() -> showFailed(getString(R.string.disk_operation_unregistered, diskName)));
+                return;
+            }
             final String cmd;
             try {
                 var task = new JSONObject(taskJsonStr);
                 var gen = new ImageCommandGenerate(diskStore);
-                gen.setCpuAffinity(
-                    MainSettingsFragment.getQemuImgCpuAffinity(getApplicationContext()));
+                gen.setCpuAffinity(cpuAffinity);
                 cmd = gen.buildCommand(task, diskPath);
                 taskAction = task.optString("action", "");
                 outputPath = gen.getOutputPath();
@@ -367,8 +376,7 @@ public final class DiskOperationActivity extends AppCompatActivity {
             // children were re-linked above, so their slots stay exactly where they are). A slot
             // landing on a base that still has overlays, or joining another VM on the same
             // disk, becomes read-only - the same rule the branch panel showed beforehand.
-            var vmStore = new VMStore();
-            vmStore.load(vmStore, this);
+            var vmStore = DiskDependencyUpdater.loadForPlanning(this);
             var shape = TreeShape.of(store);
             var cursors = AttachmentCursors.collectPersisted(
                 store, vmStore, shape.familyOf(overlay.getId()), null, java.util.List.of());
@@ -421,6 +429,157 @@ public final class DiskOperationActivity extends AppCompatActivity {
         }
     }
 
+    /**
+     * Maps a task JSON to the daemon request. Null when the task cannot be expressed exactly
+     * (for example converting into a different file), so nothing runs.
+     */
+    @Nullable
+    static JSONObject nativeRequest(
+        @NonNull JSONObject task, @Nullable DiskConfig disk, @NonNull String path) throws Exception {
+        var action = task.optString("action", "");
+        if (action.equals("create")) {
+            // Only a registered backing can be pinned by the daemon's leases.
+            if (disk != null || task.has("backing_path") || !path.startsWith("/")) return null;
+            var request = new JSONObject().put("action", action).put("folder", dirname(path)).put("name", basename(path))
+                .put("format", task.getString("format")).put("size", Long.parseLong(task.getString("size")));
+            if (task.has("backing_id")) request.put("backing_id", task.getString("backing_id"));
+            var compress = task.optString("compress", "none");
+            if (!compress.equals("none")) request.put("compress", compress);
+            if (task.optBoolean("preallocate", false)) request.put("preallocate", true);
+            return request;
+        }
+        if (disk == null) return null;
+        var request = new JSONObject().put("action", action).put("disk_id", disk.getId().toString());
+        switch (action) {
+            case "resize":
+                request.put("size", Long.parseLong(task.getString("size")));
+                if (task.optBoolean("shrink", false)) request.put("shrink", true);
+                return request;
+            case "convert":
+            case "flatten":
+                // The daemon carries an overlay's backing itself; an explicit one must match it.
+                if (task.has("backing_id") || task.optBoolean("drop_backing", false)) return null;
+                if (task.has("output") && !task.getString("output").equals(disk.getFullPath())) {
+                    // Converting into another file moves the row and its VM slots with it.
+                    var output = task.getString("output");
+                    if (!action.equals("convert") || !output.startsWith("/") || output.endsWith("/")) return null;
+                    request.put("folder", dirname(output)).put("name", basename(output));
+                }
+                if (task.has("format")) request.put("format", task.getString("format"));
+                var compress = task.optString("compress", "none");
+                if (!compress.equals("none")) request.put("compress", compress);
+                if (task.optBoolean("preallocate", false)) request.put("preallocate", true);
+                if (task.optBoolean("drop_snapshots", false)) request.put("drop_snapshots", true);
+                return request;
+            case "commit":
+                return request;
+            case "clone": {
+                var output = task.optString("output", "");
+                if (!output.startsWith("/") || output.endsWith("/")) return null;
+                return request.put("folder", dirname(output)).put("name", basename(output));
+            }
+            default:
+                return null;
+        }
+    }
+
+    private static boolean isCreate(@NonNull String taskJson) {
+        try { return "create".equals(new JSONObject(taskJson).optString("action")); }
+        catch (Exception e) { return false; }
+    }
+
+    /**
+     * The qemu-img cores for this operation. They only place the work, so when the shared
+     * defaults cannot be confirmed (a pending or uncertain save, a failed read) the operation
+     * runs on the local mirror of the setting instead of being refused over a scheduling hint.
+     */
+    @NonNull
+    private String resolveCpuAffinity() {
+        try { return DiskDefaultsClient.getInstance().forNewOperation().cpuCsv(); }
+        catch (DiskDefaultsClient.Blocked error) {
+            if (!error.unsupported) Log.w(TAG, "Shared disk defaults unconfirmed; using the local CPU set", error);
+        } catch (Exception error) {
+            Log.w(TAG, "Cannot read shared disk defaults; using the local CPU set", error);
+        }
+        return MainSettingsFragment.getQemuImgCpuAffinity(getApplicationContext());
+    }
+
+    private void runNative(@NonNull String taskJson, @NonNull String path, @NonNull java.util.Set<String> actions,
+        @NonNull String cpuAffinity) {
+        final JSONObject request;
+        try {
+            var task = new JSONObject(taskJson);
+            taskAction = task.optString("action", "");
+            request = nativeRequest(task, diskConfig, path);
+            // The settings' qemu-img cores, bound by the daemon as taskset did.
+            var cpus = CpuUtils.parseCpuSet(cpuAffinity);
+            if (request != null && !cpus.isEmpty()) request.put("cpus", new JSONArray(cpus));
+        } catch (Exception e) {
+            Log.e(TAG, "Bad native disk task", e);
+            runOnUiThread(() -> showFailed(getString(R.string.disk_operation_bad_task)));
+            return;
+        }
+        if (request == null || !actions.contains(request.optString("action"))) {
+            runOnUiThread(() -> showFailed(getString(R.string.disk_operation_native_unsupported)));
+            return;
+        }
+        var client = new DiskOperationClient(r -> DaemonConnection.getInstance().request(r));
+        DiskOperationClient.Status status;
+        try {
+            nativeTask = client.start(request);
+            nativeClient = client;
+            status = client.await(nativeTask, s -> {
+                var percent = s.percent();
+                if (percent == null) return;
+                runOnUiThread(() -> {
+                    if (!finished) tvStatus.setText(getString(R.string.disk_operation_native_progress, percent));
+                });
+            });
+        } catch (DiskOperationClient.SubmitUnknown e) {
+            Log.w(TAG, "Native disk operation submission unknown", e);
+            runOnUiThread(() -> showFailed(getString(R.string.disk_operation_native_unknown)));
+            return;
+        } catch (cn.classfun.droidvm.lib.daemon.VmConfigClient.RemoteFailure e) {
+            Log.w(TAG, fmt("Native disk operation rejected: %s", e.code), e);
+            runOnUiThread(() -> showFailed(getString(R.string.disk_operation_native_failed, e.getMessage())));
+            return;
+        } catch (Exception e) {
+            // Admitted work keeps running in the daemon; only its progress view was lost.
+            Log.w(TAG, "Lost native disk operation status", e);
+            runOnUiThread(() -> showFailed(getString(R.string.disk_operation_native_unknown)));
+            return;
+        }
+        final var done = status;
+        runOnUiThread(() -> finishNative(done));
+    }
+
+    private void finishNative(@NonNull DiskOperationClient.Status status) {
+        if (finished) return;
+        finished = true;
+        if (status.succeeded() && successIntent != null) {
+            startActivity(successIntent);
+            finish();
+            return;
+        }
+        if (status.succeeded() && autoFinish) {
+            setResult(RESULT_OK);
+            finish();
+            return;
+        }
+        progressSpinner.setVisibility(GONE);
+        ivStatus.setVisibility(VISIBLE);
+        btnCancel.setVisibility(GONE);
+        if (status.succeeded()) {
+            ivStatus.setImageResource(R.drawable.ic_large_success);
+            tvStatus.setText(R.string.disk_operation_success);
+        } else {
+            ivStatus.setImageResource(R.drawable.ic_large_error);
+            tvStatus.setText("cancelled".equals(status.state) ? getString(R.string.disk_operation_native_failed, status.state)
+                : status.needsRecovery() ? getString(R.string.disk_operation_native_unknown)
+                : getString(R.string.disk_operation_native_failed, String.valueOf(status.message)));
+        }
+    }
+
     @NonNull
     private static String detectFormat(@NonNull String path) {
         try {
@@ -438,22 +597,17 @@ public final class DiskOperationActivity extends AppCompatActivity {
     }
 
     private void startTerminalSession(String cmd) {
-        var shell = findExecute("su", "/system/bin/su");
-        var cwd = getFilesDir().getAbsolutePath();
-        var args = new String[]{"su", "-c", cmd};
-        var env = new String[]{
-            "TERM=xterm-256color",
-            "PATH=/system/bin",
-            fmt("HOME=%s", cwd),
-        };
-        session = new TerminalSession(shell, cwd, args, env, null, sessionClient);
+        sessionHandle = TerminalSessionHelper.createSession(this, cmd, false, sessionClient);
+        session = sessionHandle.session;
         terminalPanel.attachSession(session);
     }
 
     private void onProcessFinished() {
         if (finished) return;
         finished = true;
-        int exitCode = session == null ? -1 : session.getExitStatus();
+        int exitCode = sessionHandle != null
+            ? sessionHandle.resolveExitCode()
+            : (session == null ? -1 : session.getExitStatus());
         // Overlay-tree success includes its persisted relationship follow-up. Keep the progress
         // UI up until that finishes; never report success while VMStore/DiskStore is still stale.
         if (exitCode == 0 && diskConfig != null && "commit".equals(taskAction)) {
@@ -575,6 +729,16 @@ public final class DiskOperationActivity extends AppCompatActivity {
     }
 
     private void sendSigint() {
+        var client = nativeClient;
+        var task = nativeTask;
+        if (client != null && task != null && !finished) {
+            // Cooperative: the daemon refuses once the image replacement has begun.
+            runOnPool(() -> {
+                try { client.cancel(task); }
+                catch (Exception e) { Log.w(TAG, "Native disk operation cancel failed", e); }
+            });
+            return;
+        }
         if (session != null && !finished && session.isRunning()) {
             Log.i(TAG, "Sending SIGINT to process");
             shellKillProcess(session.getPid(), SIGHUP);

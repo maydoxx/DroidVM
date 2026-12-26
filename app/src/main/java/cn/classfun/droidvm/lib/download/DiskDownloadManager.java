@@ -45,7 +45,8 @@ import cn.classfun.droidvm.lib.store.disk.DiskStore;
 public final class DiskDownloadManager {
     private static final String TAG = "DiskDownload";
     private static final int MAX_RETRIES = 10;
-    private static final int CONNECT_TIMEOUT_MS = 30000;
+    // For each address of the server: without IPv6 connectivity its IPv6 address is waited out first.
+    private static final int CONNECT_TIMEOUT_MS = 10000;
     private static final int READ_TIMEOUT_MS = 30000;
     private static final int BUFFER = 65536;
     /** Abort + retry if throughput drops below ~0.7 KB/s over this window -- i.e.
@@ -451,14 +452,18 @@ public final class DiskDownloadManager {
         return current;
     }
 
-    private static DiskConfig registerDisk(Context ctx, String name, String folder) {
-        var store = new DiskStore();
-        store.load(ctx);
+    /** Registers through the native registry when it owns disks; a failure is reported, not dropped. */
+    private static DiskConfig registerDisk(Context ctx, String name, String folder) throws IOException {
         var config = new DiskConfig();
         config.setName(name);
         config.item.set("folder", folder);
-        store.add(config);
-        store.save(ctx);
+        try {
+            DiskStore.register(ctx, config);
+        } catch (IOException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IOException("Cannot register downloaded disk", e);
+        }
         return config;
     }
 

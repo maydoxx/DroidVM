@@ -10,16 +10,23 @@ import static android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_B
 import static cn.classfun.droidvm.lib.utils.StringUtils.fmt;
 
 import android.annotation.SuppressLint;
-import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ActivityInfo;
+import android.graphics.Matrix;
 import android.graphics.RectF;
+import android.content.Intent;
 import android.graphics.drawable.GradientDrawable;
+import android.hardware.SensorManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.util.Base64;
 import android.util.Log;
 import android.view.KeyCharacterMap;
+import android.view.Display;
+import android.view.InputDevice;
 import android.view.KeyEvent;
+import android.view.Menu;
 import android.view.MenuItem;
 import android.view.MotionEvent;
 import android.view.SurfaceView;
@@ -37,7 +44,6 @@ import androidx.annotation.Nullable;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
-import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 
 import com.google.android.material.appbar.MaterialToolbar;
@@ -49,20 +55,29 @@ import org.json.JSONObject;
 import java.util.UUID;
 
 import cn.classfun.droidvm.R;
+import cn.classfun.droidvm.ui.vm.display.base.ConsoleRotationNotice;
+import cn.classfun.droidvm.ui.vm.display.base.ScreenMode;
 import cn.classfun.droidvm.display.INativeDisplayRootService;
 import cn.classfun.droidvm.DroidVMApp;
 import cn.classfun.droidvm.lib.daemon.DaemonConnection;
 import cn.classfun.droidvm.lib.daemon.ForegroundCallback;
+import cn.classfun.droidvm.lib.store.vm.MotionSensors;
 import cn.classfun.droidvm.lib.store.vm.NativeDisplay;
+import cn.classfun.droidvm.ui.vm.display.external.ExternalOutputControl;
+import cn.classfun.droidvm.ui.vm.display.external.VmOutputRouter;
+import cn.classfun.droidvm.lib.store.vm.VMConfig;
 import cn.classfun.droidvm.lib.store.vm.VMScreenConfig;
+import cn.classfun.droidvm.lib.store.vm.VMStore;
 import cn.classfun.droidvm.lib.ui.DragTouchListener;
 import cn.classfun.droidvm.lib.ui.ImeInsetsExempt;
-import cn.classfun.droidvm.lib.ui.MaterialMenu;
+import cn.classfun.droidvm.lib.ui.UiRefreshRateExempt;
+import cn.classfun.droidvm.ui.vm.display.base.ConsoleInput;
+import cn.classfun.droidvm.ui.vm.display.base.ConsoleMenu;
+import cn.classfun.droidvm.ui.vm.display.base.ConsoleWorkspace;
 import cn.classfun.droidvm.ui.vm.display.base.DaemonDisplayAttach;
 import cn.classfun.droidvm.ui.vm.display.base.PhysicalKeyboardGrab;
 import cn.classfun.droidvm.ui.vm.display.base.DisplayChromeController;
 import cn.classfun.droidvm.ui.vm.display.base.DisplayExtraKeysPanel;
-import cn.classfun.droidvm.ui.vm.display.base.DisplayKeyboardMenuRow;
 import cn.classfun.droidvm.ui.vm.display.base.KeyboardMode;
 import cn.classfun.droidvm.ui.vm.display.base.DisplayPhysicalKeyboardView;
 import cn.classfun.droidvm.ui.vm.display.base.DisplaySource;
@@ -71,6 +86,7 @@ import cn.classfun.droidvm.ui.vm.display.base.InputMode;
 import cn.classfun.droidvm.ui.vm.display.base.PointerGestureTranslator;
 import cn.classfun.droidvm.ui.vm.display.nativedisplay.input.EvdevEncoder;
 import cn.classfun.droidvm.ui.vm.display.nativedisplay.input.DirectInputSink;
+import cn.classfun.droidvm.ui.vm.display.nativedisplay.input.HostMotionSensor;
 import cn.classfun.droidvm.ui.vm.display.nativedisplay.input.InputForwarder;
 import cn.classfun.droidvm.ui.vm.display.nativedisplay.input.KeyCodeMapper;
 import cn.classfun.droidvm.lib.perf.GamePerfHint;
@@ -93,8 +109,10 @@ import cn.classfun.droidvm.ui.vm.display.nativedisplay.input.TouchScaleCalculato
  */
 // ImeInsetsExempt: the display area handles the IME inset itself (root insets listener below);
 // without the exemption the app-wide ImeInsetsApplier would pad the content view a second time.
+// UiRefreshRateExempt: onResume() requests the guest screen's configured refresh rate rather than
+// forcing the panel's peak rate for a 60 Hz guest.
 public final class VMNativeDisplayActivity extends AppCompatActivity
-    implements ImeInsetsExempt, ForegroundCallback {
+    implements ImeInsetsExempt, UiRefreshRateExempt, ForegroundCallback {
     private static final String TAG = "VMNativeDisplay";
     public static final String EXTRA_VM_NAME = "vm_name";
     public static final String EXTRA_VM_ID = "vm_id";
@@ -109,10 +127,24 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
      * why touch is doing nothing; where the events go is the daemon's answer, not this one.
      */
     public static final String EXTRA_INPUT_ENABLED = "input_enabled";
+    /**
+     * Whether this console corrects the VM's motion sensors (MotionSensors.corrected); without it
+     * the console reads the VM store.
+     */
+    public static final String EXTRA_MOTION_CORRECT = "motion_correct";
+    /** Whether the VM's motion sensors carry the magnetometer (MotionSensors.magnetometer). */
+    public static final String EXTRA_MOTION_MAGNETOMETER = "motion_magnetometer";
     public static final String EXTRA_WIDTH = "display_width";
     public static final String EXTRA_HEIGHT = "display_height";
+    public static final String EXTRA_REFRESH_RATE = "display_refresh_rate";
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    // Whether the VM's motion sensors are corrected here, and what corrects them while this console
+    // is in front (null until the root service is attached, and without correction).
+    private boolean motionCorrect = false;
+    private boolean motionMagnetometer = false;
+    private HostMotionSensor motionSensor;
+    private boolean resumed = false;
     // Converts committed IME text into key events (handles Shift for upper-case/symbols).
     private final KeyCharacterMap keyCharacterMap =
         KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
@@ -126,10 +158,29 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
     private FrameLayout displayContainer;
     private SurfaceView surfaceView;
     private SurfaceView cursorView;
+    // The keyboard's side of the pointer area and the mouse buttons under it.
+    private ConsoleWorkspace workspace;
+    // Stands where the picture would be while it is on an external display (VmOutputRouter).
+    private FrameLayout externalBlock;
+    private TextView tvExternalBlock;
+    private final VmOutputRouter.Listener outputListener = this::onOutputChanged;
 
     // Last viewport transform, mirrored so the cursor overlay can be placed without asking the
     // controller to recompute it. Written only by onViewportChanged, read only on the main thread.
     private float vpBaseW, vpBaseH, vpViewScale = 1f, vpOffsetX, vpOffsetY;
+    // Quarter turns clockwise the guest's picture is shown at (the Display orientation). The guest
+    // knows nothing of it: crosvm's buffers keep the guest's size and SurfaceFlinger turns them, and
+    // touches are turned back here before they go to the guest.
+    private int displayQuarterTurns = 0;
+    // True when the guest OS itself rotated its display (e.g. macOS 90 deg / Windows Portrait)
+    // to match displayQuarterTurns: the guest already maps pointer/touch coordinates into the
+    // rotated frame, so DroidVM must keep visual coordinates instead of unturning input back.
+    private boolean guestRotatedInput = false;
+    // The Screen orientation: forced landscape or portrait, or following the system. How the system
+    // handled that request is reported separately. Both orientations are kept per VM screen.
+    private ScreenMode screenMode = ScreenMode.FOLLOW_SYSTEM;
+    private final ConsoleRotationNotice rotationNotice =
+        new ConsoleRotationNotice(this, R.string.screen_request_ignored);
 
     // True while a finger is on the container in relative-pointer mode. This is the gate for
     // viewport follow: a cursor move from a REMOTE DESKTOP session is byte-identical to one the
@@ -155,19 +206,24 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
     private String screenId = VMScreenConfig.ID_GPU0;
     /** Whether that screen has absolute input devices at all; see {@link #EXTRA_INPUT_ENABLED}. */
     private boolean screenInputEnabled = true;
+    private int guestRotation;
+    private boolean followGuest;
     private int guestWidth = 1280;
     private int guestHeight = 720;
+    private long guestRefreshRate;
 
     private DisplaySource displaySource;
     private InputForwarder inputForwarder;
-    private DirectInputSink directSink;
     private NativeExtraKeysPanel nativeExtraKeys;
     private boolean connected = false;
-    // Pointer input mode, shared with the VNC path via the "display_input_mode" pref; applied to the
-    // InputForwarder so on-screen touches route to the multi-touch / mouse / tablet virtio device.
-    private InputMode inputMode = InputMode.TOUCH;
+    // The pointer mode (shared with the VNC console), the path to the daemon, the mouse buttons:
+    // the input both consoles send alike.
+    private ConsoleInput input;
+    private ConsoleMenu menu;
     private static final String INPUT_PREFS = "droidvm_prefs";
-    private static final String KEY_INPUT_MODE = "display_input_mode";
+    private static final String KEY_DISPLAY_TURNS = "display_quarter_turns_";
+    private static final String KEY_GUEST_ROTATED_INPUT = "guest_rotated_input_";
+    private static final String KEY_SCREEN_MODE = "screen_mode_";
     // Chrome memory, shared with the VNC path: extra-keys on/off per typing surface + whether
     // the physical keyboard is up.
     private static final String KEY_KEYBOARD_MODE = "display_keyboard_mode";
@@ -178,10 +234,6 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
     private PointerGestureTranslator gestureTranslator;
     // Fractional remainders of relative mouse motion so slow drags aren't rounded away.
     private float mouseRemX, mouseRemY;
-    // Last mouse right/middle-button activity: any BACK arriving shortly after is the framework's
-    // (or OEM's) right-click fallback, regardless of what source it claims - swallow it.
-    private long lastMouseButtonMs;
-    private static final long MOUSE_BACK_SUPPRESS_MS = 800;
     // Single sources of truth for viewport geometry (fit/zoom/pan across display-area changes)
     // and chrome visibility (fullscreen / extra keys). See the controller classes for the rules.
     private DisplayViewportController viewport;
@@ -231,7 +283,7 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
             @Override
             public void onLeftButton(boolean down, float xGuest, float yGuest) {
                 if (inputForwarder == null) return;
-                if (inputMode == InputMode.TABLET) {
+                if (input.mode() == InputMode.TABLET) {
                     inputForwarder.sendAbsLeftButton(down, Math.round(xGuest), Math.round(yGuest));
                 } else {
                     inputForwarder.sendPointerButton(EvdevEncoder.BTN_LEFT, down);
@@ -247,7 +299,7 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
             @Override
             public void onRightClick(float xGuest, float yGuest) {
                 if (inputForwarder == null) return;
-                if (inputMode == InputMode.TABLET)
+                if (input.mode() == InputMode.TABLET)
                     inputForwarder.sendAbsMove(Math.round(xGuest), Math.round(yGuest));
                 inputForwarder.sendPointerButton(EvdevEncoder.BTN_RIGHT, true);
                 inputForwarder.sendPointerButton(EvdevEncoder.BTN_RIGHT, false);
@@ -291,12 +343,20 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
         screenInputEnabled = intent.getBooleanExtra(EXTRA_INPUT_ENABLED, true);
         guestWidth = (int) intent.getLongExtra(EXTRA_WIDTH, 1280);
         guestHeight = (int) intent.getLongExtra(EXTRA_HEIGHT, 720);
+        guestRefreshRate = intent.getLongExtra(EXTRA_REFRESH_RATE, 0);
         vmKey = NativeDisplay.serviceNameFromId(vmId, screenId);
+        resolveMotionCorrect(intent);
+        restoreRotationState();
         // Before the views: applyInitial() runs while they are being built and tells this
         // the keyboard mode it starts in.
         keyboardGrab = new PhysicalKeyboardGrab(vmId, () -> screenId, screenInputEnabled);
+        // The stored mode, before the views: the menu is reachable before the binder arrives, and
+        // one built on a stale TOUCH would write that back over the stored mode.
+        input = new ConsoleInput(this, vmId, () -> screenId, screenInputEnabled);
 
         bindViews();
+        input.setPointerCapture(findViewById(R.id.main),
+            this::digitizerTurns);
         toolbar.setTitle(vmName.isEmpty() ? getString(R.string.native_display_title) : vmName);
         toolbar.setNavigationOnClickListener(v -> finish());
         setupViews();
@@ -310,6 +370,12 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
             showOverlay(getString(R.string.native_display_failed));
             return;
         }
+        // The picture may be on an external display already, or go back to the one it was last
+        // shown on: the console then holds its own provider back and shows the block instead.
+        VmOutputRouter.get().addListener(outputListener);
+        showOutput(VmOutputRouter.get().displayOf(vmKey));
+        var remembered = VmOutputRouter.get().rememberedDisplay(this, vmKey);
+        if (remembered != null) VmOutputRouter.get().project(this, outputScreen(), remembered);
         displayAttach = new DaemonDisplayAttach(this, mainHandler,
             new DaemonDisplayAttach.Listener() {
                 @Override
@@ -330,14 +396,13 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
 
     private void onRootConnected(@NonNull INativeDisplayRootService service) {
         keyboardGrab.setService(service);
-        // Try a direct unix-socket sink to the daemon (one write per evdev frame, no IPC
-        // round-trip); on any failure it falls back to the vm_input JSON-RPC path below.
-        directSink = new DirectInputSink(vmId, () -> screenId, service, this::sendInputToDaemon);
-        inputForwarder = new InputForwarder(directSink);
+        // A direct unix-socket sink to the daemon (one write per evdev frame, no IPC round-trip);
+        // on any failure it falls back to the vm_input request. A forwarder is built fresh on
+        // every attach, in the mode this session is in.
+        input.attach(service);
+        inputForwarder = input.newForwarder();
         if (nativeExtraKeys != null) nativeExtraKeys.setForwarder(inputForwarder);
-        // A forwarder is built fresh on every attach and starts in TOUCH, so it has to be told
-        // the mode this session is actually in (restored in setupViews, or since changed).
-        inputForwarder.setInputMode(inputMode);
+        setupMotionSensor();
 
         // Start the VM now that listeners are up (no-op if already running).
         DaemonConnection.getInstance().buildRequest("vm_start")
@@ -363,9 +428,27 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
             new DisplaySource.Callbacks() {
                 @Override
                 public void onContentSize(int width, int height) {
+                    onDisplayGeometry(width, height, 0);
+                }
+
+                @Override
+                public void onDisplayGeometry(int width, int height, int rotation) {
+                    if (width <= 0 || height <= 0) return;
+                    if (rotation < 0 || rotation > 3) rotation = 0;
+                    boolean rotationChanged = guestRotation != rotation;
+                    guestRotation = rotation;
+                    if ((rotation & 1) != 0) {
+                        int rawWidth = width;
+                        width = height;
+                        height = rawWidth;
+                    }
+                    boolean guestOrientationChanged =
+                        (guestWidth < guestHeight) != (width < height) && width != height;
+                    followGuest |= rotation != 0;
                     guestWidth = width;
                     guestHeight = height;
-                    viewport.setContentSize(width, height);
+                    viewport.setContentSize(shownWidth(), shownHeight());
+                    if (guestOrientationChanged || rotationChanged) applyScreenOrientation();
                     // Keep the status-bar resolution label in step with a live resize.
                     if (connected)
                         setStatus(fmt(getString(R.string.native_display_connected),
@@ -382,8 +465,18 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
         // This must run here, on the main thread with displaySource assigned -- it used to sit
         // inside the binder-supplier lambda above, where the first invocation raced the field
         // assignment on a background thread and the cursor layer was wired only by luck.
+        // Before the binder arrives: a picture on an external display keeps crosvm's slot there.
+        ((NativeSurfaceSource) displaySource).setHeld(
+            VmOutputRouter.get().displayOf(vmKey) != Display.INVALID_DISPLAY);
         displaySource.setCursorView(cursorView);
         displaySource.setCursorListener(this::onGuestCursorMoved);
+        displaySource.setOnQuarterTurnsRejected(turns -> {
+            Toast.makeText(this, R.string.display_rotation_unsupported, Toast.LENGTH_LONG).show();
+            displayQuarterTurns = 0;
+            applyDisplayTurns();
+            saveRotationState();
+        });
+        if (displayQuarterTurns != 0) displaySource.setQuarterTurns(displayQuarterTurns);
         displaySource.start();
     }
 
@@ -415,6 +508,8 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
         cursorView.setVisibility(VISIBLE);
         parkCursorOverlay();
         surfaceView = findViewById(R.id.surface_view);
+        externalBlock = findViewById(R.id.external_block);
+        tvExternalBlock = findViewById(R.id.tv_external_block);
         keyboardInput = findViewById(R.id.keyboard_input);
         fabMenu = findViewById(R.id.fab_menu);
         btnFullscreen = findViewById(R.id.btn_fullscreen);
@@ -466,11 +561,21 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
             int cw = r - l, ch = b - t;
             v.post(() -> viewport.setArea(cw, ch));
         });
-        surfaceView.setOnTouchListener(this::onSurfaceTouch);
-        // MOUSE/TABLET gestures live on the container: the whole display area (letterbox included)
-        // is gesture surface; the translator pins coordinate ops to the rendered surface rect.
-        // In TOUCH mode this listener declines and raw multi-touch stays on the surface view.
+        // Every touch lands on the container, the whole display area (letterbox included). TOUCH
+        // mode maps it onto the surface and lets a finger come in off the letterbox (it touches
+        // down where it crosses the picture's edge, as off a bezel); MOUSE/TABLET gestures pin
+        // their coordinates to the rendered surface rect. The surface view itself takes none, so a
+        // gesture that begins on it still belongs to the container.
         displayContainer.setOnTouchListener(this::onContainerTouch);
+        // Touches as the digitizer reports them, not merged once a frame: Android runs a "normal" app's window at 60 Hz on a
+        // 120 Hz panel (a frame rate override), and the batched input gave the guest 60 position updates a second, so a drag
+        // could not move the guest's picture faster than 60 fps whatever its display ran at.
+        // Not on Android 17: there a pending batch can stay pending after ViewRootImpl consumes it, and the two call each
+        // other until the stack overflows (seen on SM8950, build CP2A.260605.016). The app dies while the VM runs on.
+        if (Build.VERSION.SDK_INT < 37) {
+            surfaceView.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_POINTER);
+            displayContainer.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_POINTER);
+        }
         // Host mouse/stylus: scroll wheel + right/middle buttons come as generic-motion events,
         // hover comes as hover events; both feed the pointer device so right-click/scroll/hover
         // pass through to the guest (tablet mode gives absolute hover).
@@ -479,13 +584,15 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
         // still be consumed or the framework synthesizes BACK from it.
         displayContainer.setOnGenericMotionListener(this::onSurfaceGenericMotion);
         surfaceView.setOnHoverListener(this::onSurfaceHover);
-        // Restore the persisted mode here rather than on the daemon attach: the FAB menu is
-        // reachable before the binder arrives, and a menu built on a stale TOUCH would write that
-        // back over the stored mode.
-        inputMode = InputMode.fromOrdinal(
-            getSharedPreferences(INPUT_PREFS, MODE_PRIVATE).getInt(KEY_INPUT_MODE, 0));
-        gestureTranslator = new PointerGestureTranslator(mainHandler, gestureListener);
-        gestureTranslator.setAbsolute(inputMode == InputMode.TABLET);
+        workspace = new ConsoleWorkspace(this, findViewById(R.id.main), displayContainer,
+            findViewById(R.id.pointer_buttons), java.util.List.of(extraKeysPanel, phyKeyboard),
+            input::sendPointerButton);
+        input.setWorkspace(workspace);
+        gestureTranslator = new PointerGestureTranslator(mainHandler, gestureListener,
+            getResources().getDisplayMetrics().density);
+        input.setTranslator(gestureTranslator);
+        menu = new ConsoleMenu(this, fabMenu, R.menu.menu_native_display_menu, input, workspace,
+            menuHost);
         // Keep the display area out of the system-gesture zones so multi-finger gestures
         // (two-finger right-click/scroll, three-finger zoom) don't trip OEM gestures like
         // three-finger screenshot or edge-back.
@@ -504,7 +611,7 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
                 for (int i = 0; i < afterLength; i++) tapKey(KeyEvent.KEYCODE_FORWARD_DEL);
             }
         });
-        var listener = new DragTouchListener(this, this::showFabMenu);
+        var listener = new DragTouchListener(this, () -> menu.show(buildRotationRow()));
         fabMenu.setOnTouchListener(listener);
     }
 
@@ -542,32 +649,142 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
         nativeExtraKeys.applyModifiers(false);
     }
 
-    // TOUCH mode only: raw multi-touch stays on the surface view, which is sized to the guest
-    // aspect ratio, so offsets are zero and view coords normalize straight to the multi-touch
-    // device's fixed ABS range. (Touch coords stay in view-local space even when the three-finger
-    // zoom transform is applied - Android inverse-maps them.) MOUSE/TABLET decline here so the
-    // event bubbles up to the container.
-    private boolean onSurfaceTouch(View v, MotionEvent event) {
-        if (inputMode != InputMode.TOUCH) return false;
-        if (inputForwarder == null || v.getWidth() <= 0 || v.getHeight() <= 0) return false;
-        if (isMouseButtonTouch(event)) return true;
-        var tf = TouchScaleCalculator.compute(v.getWidth(), v.getHeight());
-        inputForwarder.sendTouchEvent(event, tf.scaleX, tf.scaleY);
+    // TOUCH mode: raw multi-touch from the whole display area. A container touch is taken into the
+    // surface view's own space (the inverse of its zoom/pan transform), where the picture is the
+    // view's bounds; the surface is sized to the guest aspect ratio, so view coords normalize
+    // straight to the multi-touch device's fixed ABS range. Off the bounds they go on past it, and
+    // EvdevEncoder decides what a finger off the panel means.
+    private boolean onDisplayTouch(@NonNull MotionEvent event) {
+        int w = surfaceView.getWidth(), h = surfaceView.getHeight();
+        if (inputForwarder == null || w <= 0 || h <= 0) return false;
+        if (input.isMouseButtonTouch(event)) return true;
+        var toSurface = new Matrix();
+        surfaceView.getMatrix().invert(toSurface);
+        toSurface.preTranslate(-surfaceView.getLeft(), -surfaceView.getTop());
+        var local = MotionEvent.obtain(event);
+        local.transform(toSurface);
+        forwardSurfaceTouch(local, w, h);
+        local.recycle();
         return true;
     }
 
-    // MOUSE/TABLET gesture surface: the whole container is active; the translator pins gestures
-    // that carry guest coordinates to the rendered surface rect.
+    // A touch in the surface view's space (w x h) to the guest's digitizer.
+    private void forwardSurfaceTouch(@NonNull MotionEvent event, int w, int h) {
+        if (digitizerTurns() == 0) {
+            var tf = TouchScaleCalculator.compute(w, h);
+            inputForwarder.sendTouchEvent(event, tf.scaleX, tf.scaleY);
+            return;
+        }
+        // The view shows the picture turned; the guest's digitizer is the unturned panel. Turn the
+        // touch back about the view's centre into a rect of the panel's shape, then scale as usual.
+        int panelW = ((digitizerTurns() & 1) != 0) ? h : w, panelH = ((digitizerTurns() & 1) != 0) ? w : h;
+        var unturn = unturnAbout(w / 2f, h / 2f, digitizerTurns());
+        unturn.postTranslate((panelW - w) / 2f, (panelH - h) / 2f);
+        var unturned = MotionEvent.obtain(event);
+        unturned.transform(unturn);
+        var tf = TouchScaleCalculator.compute(panelW, panelH);
+        inputForwarder.sendTouchEvent(unturned, tf.scaleX, tf.scaleY);
+        unturned.recycle();
+    }
+
+    // A stylus event from [from] (the container, the surface view's parent, or the surface view) to
+    // the screen's pen, in any input mode: into the surface view's space as onDisplayTouch takes a
+    // touch, then unturned and scaled as forwardSurfaceTouch does. The transforms turn the event's
+    // orientation with its coordinates, so the pen's tilt arrives in the guest panel's frame.
+    private boolean onPenEvent(@NonNull View from, @NonNull MotionEvent event) {
+        int w = surfaceView.getWidth(), h = surfaceView.getHeight();
+        if (inputForwarder == null || w <= 0 || h <= 0) return false;
+        var local = MotionEvent.obtain(event);
+        if (from != surfaceView) {
+            var toSurface = new Matrix();
+            surfaceView.getMatrix().invert(toSurface);
+            toSurface.preTranslate(-surfaceView.getLeft(), -surfaceView.getTop());
+            local.transform(toSurface);
+        }
+        boolean unturnInput = (digitizerTurns() != 0);
+        int panelW = (unturnInput && ((digitizerTurns() & 1) != 0)) ? h : w;
+        int panelH = (unturnInput && ((digitizerTurns() & 1) != 0)) ? w : h;
+        if (unturnInput) {
+            var unturn = unturnAbout(w / 2f, h / 2f, digitizerTurns());
+            unturn.postTranslate((panelW - w) / 2f, (panelH - h) / 2f);
+            local.transform(unturn);
+        }
+        var tf = TouchScaleCalculator.compute(panelW, panelH);
+        inputForwarder.sendPenEvent(local, tf.scaleX, tf.scaleY, penDistanceMax(event));
+        local.recycle();
+        return true;
+    }
+
+    // The stylus' AXIS_DISTANCE maximum, or 0 when its device states no range for it.
+    private static float penDistanceMax(@NonNull MotionEvent event) {
+        var device = event.getDevice();
+        if (device == null) return 0f;
+        var range = device.getMotionRange(MotionEvent.AXIS_DISTANCE, event.getSource());
+        return range == null ? 0f : range.getMax();
+    }
+
+    // Whether pointer/touch coordinates must be turned back to the unturned guest framebuffer.
+    private boolean shouldUnturnInput() {
+        return displayQuarterTurns != 0 && !guestRotatedInput;
+    }
+
+    // The guest's picture as shown: a quarter (or three-quarter) turn makes it as wide as the guest
+    // is tall.
+    private boolean pictureSideways() {
+        return (displayQuarterTurns & 1) != 0;
+    }
+
+    private int shownWidth() {
+        return pictureSideways() ? guestHeight : guestWidth;
+    }
+
+    private int shownHeight() {
+        return pictureSideways() ? guestWidth : guestHeight;
+    }
+
+    // From the shown picture back to the guest's: the picture's turn undone about a centre point.
+    // The unturned picture has the same centre, so a shown rect about it maps onto the guest's.
+    private int digitizerTurns() {
+        return DisplayTurns.combined(guestRotation, shouldUnturnInput() ? displayQuarterTurns : 0);
+    }
+
+    private int pictureTurns() {
+        return DisplayTurns.combined(guestRotation, displayQuarterTurns);
+    }
+
+    private static Matrix unturnAbout(float centreX, float centreY, int turns) {
+        var m = new Matrix();
+        m.setRotate(-90f * turns, centreX, centreY);
+        return m;
+    }
+
+    // Where a guest framebuffer point is in the shown picture, in the picture's own units (its size
+    // being shownWidth() x shownHeight()). The inverse of unturnAbout, for the cursor overlay.
+    @NonNull
+    private float[] guestToShown(float gx, float gy) {
+        return DisplayTurns.toShown(gx, gy, shownWidth(), shownHeight(), pictureTurns());
+    }
+
+    // The whole container is the touch surface. TOUCH goes to the guest's digitizer as raw
+    // multi-touch; TRACKPAD's fingers to the VM's trackpad; MOUSE/TABLET (and a hardware mouse in
+    // TRACKPAD) to the gesture translator, which pins gestures that carry guest coordinates to the
+    // rendered surface rect.
     private boolean onContainerTouch(View v, MotionEvent event) {
-        if (inputMode == InputMode.TOUCH) return false;
+        if (EvdevEncoder.penPointer(event) >= 0) return onPenEvent(v, event);
+        if (input.mode() == InputMode.TOUCH) return onDisplayTouch(event);
+        if (input.mode() == InputMode.TRACKPAD && ConsoleInput.isFingerTouch(event))
+            return onTrackpadTouch(event);
         if (inputForwarder == null || gestureTranslator == null) return false;
-        if (isMouseButtonTouch(event)) return true;
+        if (input.isMouseButtonTouch(event)) return true;
         // TABLET absolute coords go to the normalized-range evdev absolute-mouse device; MOUSE
-        // REL deltas are guest px, so they scale against the guest resolution instead.
-        float unitW = inputMode == InputMode.TABLET
-            ? EvdevEncoder.NORMALIZED_ABS_MAX : guestWidth;
-        float unitH = inputMode == InputMode.TABLET
-            ? EvdevEncoder.NORMALIZED_ABS_MAX : guestHeight;
+        // REL deltas are guest px, so they scale against the guest resolution instead (or the
+        // turned resolution when the guest itself rotated its desktop to match displayQuarterTurns).
+        int turns = digitizerTurns();
+        boolean sideways = DisplayTurns.sideways(turns);
+        float unitW = input.mode() == InputMode.TABLET
+            ? EvdevEncoder.NORMALIZED_ABS_MAX : (sideways ? shownHeight() : shownWidth());
+        float unitH = input.mode() == InputMode.TABLET
+            ? EvdevEncoder.NORMALIZED_ABS_MAX : (sideways ? shownWidth() : shownHeight());
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 pointerDriveActive = true;
@@ -579,7 +796,40 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
             default:
                 break;
         }
-        return gestureTranslator.onTouchEvent(event, displayRectInContainer(), unitW, unitH);
+        var rect = displayRectInContainer();
+        if (turns == 0) {
+            return gestureTranslator.onTouchEvent(event, rect, unitW, unitH);
+        }
+        // Undo the picture's turn about its centre: absolute positions land in the unturned
+        // picture's rect, and relative moves turn with them.
+        float cx = rect.centerX(), cy = rect.centerY();
+        float halfW = (sideways ? rect.height() : rect.width()) / 2f;
+        float halfH = (sideways ? rect.width() : rect.height()) / 2f;
+        var unturned = MotionEvent.obtain(event);
+        unturned.transform(unturnAbout(cx, cy, turns));
+        boolean handled = gestureTranslator.onTouchEvent(unturned,
+            new RectF(cx - halfW, cy - halfH, cx + halfW, cy + halfH), unitW, unitH);
+        unturned.recycle();
+        return handled;
+    }
+
+    // TRACKPAD mode: the whole container is the trackpad, its fingers where they are on it in
+    // millimetres (no picture to map to: the guest moves its own pointer). Drives the pointer, as
+    // MOUSE does, for the zoomed view's cursor following.
+    private boolean onTrackpadTouch(@NonNull MotionEvent event) {
+        if (inputForwarder == null) return false;
+        switch (event.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                pointerDriveActive = true;
+                break;
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL:
+                pointerDriveActive = false;
+                break;
+            default:
+                break;
+        }
+        return input.sendTrackpadTouch(event);
     }
 
     /**
@@ -605,8 +855,9 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
         lastCursorX = gx;
         lastCursorY = gy;
         positionCursorOverlay();
-        if (pointerDriveActive && inputMode == InputMode.MOUSE && viewport != null) {
-            viewport.panToShowContentPoint(gx, gy, CURSOR_FOLLOW_MARGIN_PX);
+        if (pointerDriveActive && input.mode().isVmPointer() && viewport != null) {
+            float[] shown = guestToShown(gx, gy);
+            viewport.panToShowContentPoint(shown[0], shown[1], CURSOR_FOLLOW_MARGIN_PX);
         }
     }
 
@@ -641,18 +892,25 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
         if (area == null || area.getWidth() <= 0) {
             return;
         }
-        float vx = lastCursorX * vpBaseW / guestWidth;
-        float vy = lastCursorY * vpBaseH / guestHeight;
+        float[] shown = guestToShown(lastCursorX, lastCursorY);
+        float vx = shown[0] * vpBaseW / shownWidth();
+        float vy = shown[1] * vpBaseH / shownHeight();
         float cx = area.getWidth() / 2f + vpOffsetX + (vx - vpBaseW / 2f) * vpViewScale;
         float cy = area.getHeight() / 2f + vpOffsetY + (vy - vpBaseH / 2f) * vpViewScale;
-        float pxPerGuestPx = (vpBaseW / (float) guestWidth) * vpViewScale;
+        float pxPerGuestPx = (vpBaseW / (float) shownWidth()) * vpViewScale;
+        // crosvm turns the cursor plane with the scanout, so its hotspot corner (the image's top
+        // left) moves round the overlay: top right after a quarter turn, and so on.
+        float plane = DisplayProvider.CURSOR_PLANE_PX * pxPerGuestPx;
+        int turns = pictureTurns();
+        boolean hotspotRight = turns == 1 || turns == 2;
+        boolean hotspotBottom = turns == 2 || turns == 3;
 
         cursorView.setPivotX(0f);
         cursorView.setPivotY(0f);
         cursorView.setScaleX(pxPerGuestPx);
         cursorView.setScaleY(pxPerGuestPx);
-        cursorView.setTranslationX(cx);
-        cursorView.setTranslationY(cy);
+        cursorView.setTranslationX(hotspotRight ? cx - plane : cx);
+        cursorView.setTranslationY(hotspotBottom ? cy - plane : cy);
         if (cursorView.getVisibility() != VISIBLE) {
             cursorView.setVisibility(VISIBLE);
         }
@@ -662,16 +920,6 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
     // button in buttonState). Those are delivered by the generic-motion handler; keep them out of
     // the tap/gesture path (else right-click doubles as a left tap) but consume them so the
     // framework doesn't synthesize a BACK key from an unhandled right-click.
-    private boolean isMouseButtonTouch(@NonNull MotionEvent event) {
-        if ((event.getSource() & android.view.InputDevice.SOURCE_MOUSE) != 0
-            && (event.getButtonState() & (MotionEvent.BUTTON_SECONDARY
-                | MotionEvent.BUTTON_TERTIARY | MotionEvent.BUTTON_STYLUS_PRIMARY)) != 0) {
-            lastMouseButtonMs = android.os.SystemClock.uptimeMillis();
-            return true;
-        }
-        return false;
-    }
-
     // Where the guest frame is rendered, in container coordinates: the letterbox-fitted surface
     // bounds mapped through the viewport's current zoom/pan transform.
     @NonNull
@@ -686,6 +934,13 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
     // Button presses are ALWAYS consumed - an unhandled BUTTON_SECONDARY press is what makes the
     // framework synthesize a BACK key, which must never fire inside the VM display.
     private boolean onSurfaceGenericMotion(View v, MotionEvent event) {
+        // A stylus' barrel buttons are the pen's, not a mouse's right and middle buttons.
+        int genericAction = event.getActionMasked();
+        if ((genericAction == MotionEvent.ACTION_BUTTON_PRESS
+            || genericAction == MotionEvent.ACTION_BUTTON_RELEASE)
+            && EvdevEncoder.penPointer(event) >= 0) {
+            return onPenEvent(v, event);
+        }
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_SCROLL:
                 if (inputForwarder != null) {
@@ -696,12 +951,14 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
                 return true;
             case MotionEvent.ACTION_BUTTON_PRESS:
             case MotionEvent.ACTION_BUTTON_RELEASE: {
-                lastMouseButtonMs = android.os.SystemClock.uptimeMillis();
+                input.noteMouseButton();
                 short btn = mapActionButton(event.getActionButton());
                 if (btn != 0 && inputForwarder != null) {
                     inputForwarder.sendPointerButton(btn,
                         event.getActionMasked() == MotionEvent.ACTION_BUTTON_PRESS);
                 }
+                if (genericAction == MotionEvent.ACTION_BUTTON_RELEASE)
+                    input.requestPointerCaptureAfterClick(event);
                 return true;
             }
             default:
@@ -709,15 +966,28 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
         }
     }
 
-    // Host pointer hover (no button): TABLET mode only - absolute hover on the guest tablet.
-    // MOUSE/TOUCH modes deliberately ignore Android-side hover.
+    // Host pointer hover (no button): a stylus goes to the pen in any mode; a mouse is absolute
+    // hover on the guest tablet in TABLET mode only - MOUSE/TOUCH modes deliberately ignore it.
     private boolean onSurfaceHover(View v, MotionEvent event) {
         if (inputForwarder == null || v.getWidth() <= 0 || v.getHeight() <= 0) return false;
-        if (inputMode != InputMode.TABLET) return false;
+        // A hovering stylus is the pen in range, in every mode.
+        if (EvdevEncoder.penPointer(event) >= 0) return onPenEvent(v, event);
+        if (input.mode() != InputMode.TABLET) return false;
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_HOVER_MOVE || action == MotionEvent.ACTION_HOVER_ENTER) {
-            var tf = TouchScaleCalculator.compute(v.getWidth(), v.getHeight());
-            inputForwarder.sendHover(event.getX(), event.getY(), tf.scaleX, tf.scaleY);
+            int w = v.getWidth(), h = v.getHeight();
+            if (digitizerTurns() == 0) {
+                var tf = TouchScaleCalculator.compute(w, h);
+                inputForwarder.sendHover(event.getX(), event.getY(), tf.scaleX, tf.scaleY);
+                return true;
+            }
+            int panelW = ((digitizerTurns() & 1) != 0) ? h : w, panelH = ((digitizerTurns() & 1) != 0) ? w : h;
+            float[] at = {event.getX(), event.getY()};
+            var unturn = unturnAbout(w / 2f, h / 2f, digitizerTurns());
+            unturn.postTranslate((panelW - w) / 2f, (panelH - h) / 2f);
+            unturn.mapPoints(at);
+            var tf = TouchScaleCalculator.compute(panelW, panelH);
+            inputForwarder.sendHover(at[0], at[1], tf.scaleX, tf.scaleY);
             return true;
         }
         return false;
@@ -735,36 +1005,11 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
         }
     }
 
-    // Sink for InputForwarder: ships encoded evdev to the daemon, which owns the crosvm input
-    // sockets and writes them to the guest. Called on the (single) InputForwarder worker thread, so
-    // the synchronous request keeps events ordered and back-pressured.
-    private boolean sendInputToDaemon(int channel, @NonNull byte[] data) {
-        try {
-            var req = new JSONObject();
-            req.put("command", "vm_input");
-            req.put("vm_id", vmId);
-            req.put("screen", screenId);
-            req.put("channel", channel);
-            req.put("data", Base64.encodeToString(data, Base64.NO_WRAP));
-            var resp = DaemonConnection.getInstance().request(req);
-            return resp.optBoolean("delivered", false);
-        } catch (Exception e) {
-            return false;
-        }
-    }
-
     @Override
     public boolean dispatchKeyEvent(@NonNull KeyEvent event) {
+        if (input != null && input.swallowsPointerCaptureKey(event)) return true;
         int keyCode = event.getKeyCode();
-        // A hardware-mouse right-click the framework (or OEM ROM) failed to see consumed gets
-        // synthesized as a BACK key - sometimes mouse-sourced, sometimes (OEM injection) claiming
-        // a keyboard/virtual source. Swallow BACK when it's mouse-sourced OR arrives right after
-        // any mouse right/middle-button activity; the click itself already went to the guest.
-        if (keyCode == KeyEvent.KEYCODE_BACK
-            && ((event.getSource() & android.view.InputDevice.SOURCE_MOUSE) != 0
-                || android.os.SystemClock.uptimeMillis() - lastMouseButtonMs
-                    < MOUSE_BACK_SUPPRESS_MS))
-            return true;
+        if (input.swallowsBack(event)) return true;
         if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)
             return super.dispatchKeyEvent(event);
         if (inputForwarder != null && connected) {
@@ -820,6 +1065,11 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
                     surfaceView.setScaleY(viewScale);
                     surfaceView.setTranslationX(offsetX);
                     surfaceView.setTranslationY(offsetY);
+                    externalBlock.setLayoutParams(new FrameLayout.LayoutParams(baseW, baseH, CENTER));
+                    externalBlock.setScaleX(viewScale);
+                    externalBlock.setScaleY(viewScale);
+                    externalBlock.setTranslationX(offsetX);
+                    externalBlock.setTranslationY(offsetY);
                     vpBaseW = baseW;
                     vpBaseH = baseH;
                     vpViewScale = viewScale;
@@ -833,7 +1083,7 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
                     // Auto-resize Guest Display: no guest-side channel on this path yet.
                 }
             });
-        viewport.setContentSize(guestWidth, guestHeight);
+        viewport.setContentSize(shownWidth(), shownHeight());
 
         var inputPrefs = getSharedPreferences(INPUT_PREFS, MODE_PRIVATE);
         chrome = new DisplayChromeController(
@@ -872,7 +1122,8 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
 
         View root = findViewById(R.id.main);
         ViewCompat.setOnApplyWindowInsetsListener(root, (v, insets) -> {
-            Insets sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars());
+            Insets sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars()
+                | WindowInsetsCompat.Type.displayCutout());
             Insets ime = insets.getInsets(WindowInsetsCompat.Type.ime());
             // The Main row's shared slot follows the IME: Fn while it is up, "show IME" while
             // it is down. The system owns that visibility, so read it rather than track it.
@@ -880,7 +1131,7 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
             boolean fullscreen = chrome != null && chrome.isFullscreen();
             int top = fullscreen ? 0 : sysBars.top;
             int bottom = Math.max(fullscreen ? 0 : sysBars.bottom, ime.bottom);
-            v.setPadding(0, top, 0, bottom);
+            v.setPadding(fullscreen ? 0 : sysBars.left, top, fullscreen ? 0 : sysBars.right, bottom);
             return insets;
         });
         ViewCompat.requestApplyInsets(root);
@@ -931,96 +1182,236 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
         chrome.toggleFullscreen();
     }
 
-    private void showFabMenu() {
-        var popup = new MaterialMenu(this, fabMenu);
-        popup.inflate(R.menu.menu_native_display_menu);
-        var header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.VERTICAL);
-        header.addView(buildInputModeHeader(popup));
-        header.addView(DisplayKeyboardMenuRow.build(
-            getLayoutInflater(), chrome.getKeyboardMode(), this::applyKeyboardMode,
-            popup::dismiss));
-        popup.setHeaderView(header);
-        popup.setOnMenuItemClickListener(this::onMenuItemClicked);
-        popup.show();
-    }
-
-    // Menu header: one row of three icon buttons (touch / tablet / mouse), active mode checked.
-    private View buildInputModeHeader(MaterialMenu popup) {
-        var group = (com.google.android.material.button.MaterialButtonToggleGroup)
-            getLayoutInflater().inflate(R.layout.view_input_mode_toggle, null);
-        group.check(inputMode == InputMode.MOUSE ? R.id.mode_mouse
-            : inputMode == InputMode.TABLET ? R.id.mode_tablet : R.id.mode_touch);
-        group.addOnButtonCheckedListener((g, checkedId, isChecked) -> {
-            if (!isChecked) return;
-            setInputModeTo(checkedId == R.id.mode_mouse ? InputMode.MOUSE
-                : checkedId == R.id.mode_tablet ? InputMode.TABLET : InputMode.TOUCH);
-            popup.dismiss();
-        });
-        return group;
-    }
-
     // Selecting the system keyboard summons the IME; anything else puts it away, so the mode
     // and what is actually on screen agree.
     private void applyKeyboardMode(@NonNull KeyboardMode mode) {
         chrome.setKeyboardMode(mode);
         if (mode == KeyboardMode.SYSTEM) toggleSoftKeyboard();
-        else hideSoftKeyboard();
+        else ConsoleInput.hideSoftKeyboard(this, keyboardInput);
     }
 
-    // Dropping the editor's focus first matters: it is what the IME is attached to, and some
-    // ROMs re-show the keyboard for a still-focused editor right after a hide request.
-    private void hideSoftKeyboard() {
-        keyboardInput.clearFocus();
-        var controller = WindowCompat.getInsetsController(getWindow(), keyboardInput);
-        controller.hide(WindowInsetsCompat.Type.ime());
-        var imm = getSystemService(InputMethodManager.class);
-        if (imm != null)
-            imm.hideSoftInputFromWindow(findViewById(R.id.main).getWindowToken(), 0);
-    }
-
-    private boolean onMenuItemClicked(@NonNull MenuItem item) {
-        int id = item.getItemId();
-        if (id == R.id.menu_fullscreen) {
-            toggleFullscreen();
-            return true;
-        } else if (id == R.id.menu_rotate) {
-            toggleOrientation();
-            return true;
+    private final ConsoleMenu.Host menuHost = new ConsoleMenu.Host() {
+        @Override
+        public void selectInputMode(@NonNull InputMode mode) {
+            input.setMode(mode);
         }
-        return false;
+
+        @NonNull
+        @Override
+        public KeyboardMode keyboardMode() {
+            return chrome.getKeyboardMode();
+        }
+
+        @Override
+        public void selectKeyboardMode(@NonNull KeyboardMode mode) {
+            applyKeyboardMode(mode);
+        }
+
+        @Override
+        public void toggleFullscreen() {
+            VMNativeDisplayActivity.this.toggleFullscreen();
+        }
+
+        @NonNull
+        @Override
+        public VmOutputRouter.Screen outputScreen() {
+            return VMNativeDisplayActivity.this.outputScreen();
+        }
+
+        @Override
+        public void prepareMenu(@NonNull Menu menu) {
+            var rotatedItem = menu.findItem(R.id.menu_guest_rotated_input);
+            if (rotatedItem != null) {
+                rotatedItem.setVisible(displayQuarterTurns != 0);
+                rotatedItem.setTitle(guestRotatedInput
+                    ? R.string.guest_rotated_input_on : R.string.guest_rotated_input_off);
+            }
+            var grabItem = menu.findItem(R.id.menu_pointer_grab);
+            if (grabItem != null) {
+                grabItem.setTitle(input.isPointerCaptureEnabled()
+                    ? R.string.native_pointer_grab_on : R.string.native_pointer_grab_off);
+            }
+            var naturalItem = menu.findItem(R.id.menu_pointer_natural_scroll);
+            if (naturalItem != null) {
+                naturalItem.setTitle(input.isPointerNaturalScroll()
+                    ? R.string.native_pointer_natural_scroll_on
+                    : R.string.native_pointer_natural_scroll_off);
+            }
+        }
+
+        @Override
+        public boolean onItem(@NonNull MenuItem item) {
+            int id = item.getItemId();
+            if (id == R.id.menu_guest_rotated_input) {
+                guestRotatedInput = !guestRotatedInput;
+                saveRotationState();
+                Toast.makeText(VMNativeDisplayActivity.this,
+                    guestRotatedInput
+                        ? R.string.guest_rotated_input_on : R.string.guest_rotated_input_off,
+                    Toast.LENGTH_SHORT).show();
+                return true;
+            }
+            if (id == R.id.menu_pointer_grab) {
+                boolean next = !input.isPointerCaptureEnabled();
+                input.setPointerCaptureEnabled(next);
+                if (next)
+                    Toast.makeText(VMNativeDisplayActivity.this, R.string.native_pointer_grab_hint,
+                        Toast.LENGTH_SHORT).show();
+                return true;
+            }
+            if (id == R.id.menu_pointer_natural_scroll) {
+                boolean next = !input.isPointerNaturalScroll();
+                input.setPointerNaturalScroll(next);
+                Toast.makeText(VMNativeDisplayActivity.this,
+                    next ? R.string.native_pointer_natural_scroll_on
+                        : R.string.native_pointer_natural_scroll_off,
+                    Toast.LENGTH_SHORT).show();
+                return true;
+            }
+            return false;
+        }
+    };
+
+    @NonNull
+    private VmOutputRouter.Screen outputScreen() {
+        return new VmOutputRouter.Screen(vmId, screenId, vmName, guestWidth, guestHeight);
     }
 
-    // Select TOUCH/MOUSE/TABLET: persist (shared with VNC) and route the InputForwarder + gesture
-    // translator to the matching virtio-input device. The segmented header shows the active mode.
-    private void setInputModeTo(@NonNull InputMode mode) {
-        if (inputMode == mode) return;
-        // Both absolute modes ride this screen's own devices, so with them switched off the mode
-        // is selectable and inert. Say so once, here, rather than leaving the user tapping a
-        // screen that answers nothing -- and say the true reason, which is a VM that has to be
-        // started again, not a setting that would take effect if they waited.
-        //
-        // The switch reaches typing too now, since the keyboard became this screen's rather than
-        // the VM's. The hint names no device, so it stays true of all three; MOUSE is still the
-        // one thing the switch does not touch, the relative pointer being the VM's.
-        if (!screenInputEnabled && mode != InputMode.MOUSE)
-            Toast.makeText(this, R.string.display_input_disabled_hint, Toast.LENGTH_LONG).show();
-        inputMode = mode;
+    private void onOutputChanged(@NonNull String key, int displayId) {
+        if (key.equals(vmKey)) showOutput(displayId);
+    }
+
+    // Where the picture is: here, or on [displayId] with the block standing in for it.
+    private void showOutput(int displayId) {
+        boolean external = displayId != Display.INVALID_DISPLAY;
+        if (displaySource instanceof NativeSurfaceSource)
+            ((NativeSurfaceSource) displaySource).setHeld(external);
+        externalBlock.setVisibility(external ? VISIBLE : GONE);
+        if (external) tvExternalBlock.setText(ExternalOutputControl.blockText(this, displayId));
+    }
+
+    // Menu header row, segmented like the two above it: turn the Display left, the Screen
+    // orientation in turn (forced landscape, forced portrait, the system's; the icon says which),
+    // turn the Display right. All three are actions, unchecked again at once.
+    private View buildRotationRow() {
+        var group = (com.google.android.material.button.MaterialButtonToggleGroup)
+            getLayoutInflater().inflate(R.layout.view_rotation_row, null);
+        MaterialButton screen = group.findViewById(R.id.screen_mode);
+        Runnable showMode = () -> {
+            screen.setIconResource(screenModeIcon(screenMode));
+            var label = getString(screenModeLabel(screenMode));
+            screen.setContentDescription(label);
+            screen.setTooltipText(label);
+        };
+        showMode.run();
+        group.addOnButtonCheckedListener((g, checkedId, isChecked) -> {
+            if (!isChecked) return;
+            g.uncheck(checkedId);
+            if (checkedId == R.id.screen_mode) {
+                setScreenMode(screenMode.next());
+                showMode.run();
+            } else {
+                turnDisplay(checkedId == R.id.rotate_display_left ? -1 : 1);
+            }
+        });
+        return group;
+    }
+
+    private static int screenModeIcon(@NonNull ScreenMode mode) {
+        switch (mode) {
+            case LANDSCAPE:
+                return R.drawable.ic_screen_landscape;
+            case PORTRAIT:
+                return R.drawable.ic_screen_portrait;
+            default:
+                return R.drawable.ic_screen_rotation;
+        }
+    }
+
+    private static int screenModeLabel(@NonNull ScreenMode mode) {
+        switch (mode) {
+            case LANDSCAPE:
+                return R.string.screen_force_landscape;
+            case PORTRAIT:
+                return R.string.screen_force_portrait;
+            default:
+                return R.string.screen_follow_system;
+        }
+    }
+
+    /**
+     * Turn the guest's picture a quarter turn (Display orientation). The guest's panel keeps its
+     * size; corrected motion sensors turn with the picture. The Screen stays as it is.
+     */
+    private void turnDisplay(int quarterTurns) {
+        int turns = (displayQuarterTurns + quarterTurns) & 3;
+        if (turns == displayQuarterTurns) return;
+        if (displaySource == null || !displaySource.setQuarterTurns(turns)) {
+            if (displaySource == null) {
+                Toast.makeText(this, R.string.display_rotation_unsupported, Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
+        displayQuarterTurns = turns;
+        applyDisplayTurns();
+        saveRotationState();
+    }
+
+    /**
+     * Force the Screen landscape or portrait, or let it follow the system. The Display orientation
+     * stays. A forced one the system does not turn the display for is said so once it has answered.
+     */
+    private void setScreenMode(@NonNull ScreenMode mode) {
+        screenMode = mode;
+        applyScreenOrientation();
+        saveRotationState();
+        rotationNotice.requested(mode.request);
+    }
+
+    private void applyScreenOrientation() {
+        int orientation = screenMode.request;
+        if (followGuest && screenMode == ScreenMode.FOLLOW_SYSTEM && guestWidth != guestHeight && guestWidth > 0 && guestHeight > 0) {
+            boolean reverse = pictureTurns() >= 2;
+            orientation = shownHeight() > shownWidth()
+                ? (reverse ? ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT)
+                : (reverse ? ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE : ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+        }
+        if (getRequestedOrientation() != orientation) setRequestedOrientation(orientation);
+        updateMotionPicture();
+    }
+
+    @Override
+    public void onConfigurationChanged(@NonNull android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        updateMotionPicture();
+    }
+
+    // Corrected motion sensors turn the phone's motion by the window's turn and the picture's.
+    private void updateMotionPicture() {
+        if (motionSensor != null) motionSensor.setPicture(displayQuarterTurns);
+    }
+
+    // The picture's new shape: the viewport fits it, and the cursor overlay follows.
+    private void applyDisplayTurns() {
+        if (viewport != null) viewport.setContentSize(shownWidth(), shownHeight());
+        positionCursorOverlay();
+        updateMotionPicture();
+    }
+
+    private void restoreRotationState() {
+        var prefs = getSharedPreferences(INPUT_PREFS, MODE_PRIVATE);
+        displayQuarterTurns = prefs.getInt(KEY_DISPLAY_TURNS + vmKey, 0) & 3;
+        guestRotatedInput = prefs.getBoolean(KEY_GUEST_ROTATED_INPUT + vmKey, false);
+        screenMode = ScreenMode.fromOrdinal(prefs.getInt(KEY_SCREEN_MODE + vmKey, 0));
+        applyScreenOrientation();
+    }
+
+    private void saveRotationState() {
         getSharedPreferences(INPUT_PREFS, MODE_PRIVATE).edit()
-            .putInt(KEY_INPUT_MODE, inputMode.ordinal()).apply();
-        if (inputForwarder != null) inputForwarder.setInputMode(inputMode);
-        if (gestureTranslator != null) {
-            gestureTranslator.setAbsolute(inputMode == InputMode.TABLET);
-            gestureTranslator.reset();
-        }
-    }
-
-    private void toggleOrientation() {
-        boolean landscape = getResources().getConfiguration().orientation
-            == android.content.res.Configuration.ORIENTATION_LANDSCAPE;
-        setRequestedOrientation(landscape
-            ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-            : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+            .putInt(KEY_DISPLAY_TURNS + vmKey, displayQuarterTurns)
+            .putBoolean(KEY_GUEST_ROTATED_INPUT + vmKey, guestRotatedInput)
+            .putInt(KEY_SCREEN_MODE + vmKey, screenMode.ordinal())
+            .apply();
     }
 
     /**
@@ -1114,9 +1505,45 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
         });
     }
 
+    /**
+     * Ask the host panel to run at the rate this screen was configured with. The guest already
+     * knows the rate (crosvm puts it in the EDID), but nothing told Android: on a panel left at
+     * its default the scanout presents at that default no matter what the guest renders at.
+     * Picks the slowest supported mode at the current resolution that still meets the guest's
+     * rate, so a 60 Hz guest on a 120 Hz-capable panel does not force the panel's top mode.
+     */
+    private void requestRefreshRate(long hz) {
+        if (hz <= 0) return;
+        var display = getDisplay();
+        if (display == null) return;
+        android.view.Display.Mode current = display.getMode();
+        android.view.Display.Mode best = null;
+        for (android.view.Display.Mode m : display.getSupportedModes()) {
+            if (m.getPhysicalWidth() != current.getPhysicalWidth()
+                || m.getPhysicalHeight() != current.getPhysicalHeight()) continue;
+            if (m.getRefreshRate() + 0.01f < hz) continue;
+            if (best == null || m.getRefreshRate() < best.getRefreshRate()) best = m;
+        }
+        var lp = getWindow().getAttributes();
+        if (best != null)
+            lp.preferredDisplayModeId = best.getModeId();
+        else
+            // No mode at this resolution reaches it (e.g. a 120 Hz guest on a 60 Hz panel):
+            // vote the rate and let the system pick the closest one it has.
+            lp.preferredRefreshRate = hz;
+        getWindow().setAttributes(lp);
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (input != null) input.setPointerCaptureFocused(hasFocus);
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
+        requestRefreshRate(guestRefreshRate);
         // A VM display is on screen and rendering: tell the platform this is sustained heavy
         // gameplay so its power policy raises clocks (see GamePerfHint).
         GamePerfHint.enterGameplay(this);
@@ -1124,32 +1551,89 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
         // from eating multi-finger input meant for the guest (see SystemGestureGuard).
         SystemGestureGuard.enterDisplay();
         keyboardGrab.setResumed(true);
+        input.setPointerCaptureResumed(true);
+        resumed = true;
+        updateMotionPicture();
+        if (motionSensor != null) motionSensor.start();
+    }
+
+    // The launching intent says whether to correct; a console opened another way (am start) asks
+    // the VM store, off the main thread, and sets the sensors up when the answer comes back.
+    private void resolveMotionCorrect(@NonNull Intent intent) {
+        if (intent.hasExtra(EXTRA_MOTION_CORRECT)) {
+            motionCorrect = intent.getBooleanExtra(EXTRA_MOTION_CORRECT, false);
+            motionMagnetometer = intent.getBooleanExtra(EXTRA_MOTION_MAGNETOMETER, false);
+            return;
+        }
+        var id = vmId;
+        if (id.isEmpty()) return;
+        new Thread(() -> {
+            var store = new VMStore();
+            store.load(this);
+            VMConfig config;
+            try {
+                config = store.findById(UUID.fromString(id));
+            } catch (IllegalArgumentException e) {
+                config = null;
+            }
+            boolean correct = config != null && MotionSensors.corrected(config.item);
+            boolean magnetometer = config != null && MotionSensors.magnetometer(config.item);
+            mainHandler.post(() -> {
+                if (isDestroyed()) return;
+                motionCorrect = correct;
+                motionMagnetometer = magnetometer;
+                setupMotionSensor();
+            });
+        }, "MotionSensors").start();
+    }
+
+    // (Re)built with every forwarder: a re-attach makes a new one, and the old sensor feed dies
+    // with the old forwarder. The phone's motion is turned by the window's rotation and then by
+    // the Display orientation (updateMotionPicture).
+    private void setupMotionSensor() {
+        if (motionSensor != null) {
+            motionSensor.stop();
+            motionSensor = null;
+        }
+        if (!motionCorrect || inputForwarder == null) return;
+        var sensors = getSystemService(SensorManager.class);
+        if (sensors == null) return;
+        motionSensor = new HostMotionSensor(sensors, inputForwarder, () -> {
+            var display = getDisplay();
+            return display == null ? 0 : display.getRotation();
+        }, motionMagnetometer);
+        updateMotionPicture();
+        if (resumed) motionSensor.start();
     }
 
     @Override
     protected void onPause() {
+        rotationNotice.cancel();
         super.onPause();
         GamePerfHint.exitGameplay(this);
         SystemGestureGuard.exitDisplay();
         keyboardGrab.setResumed(false);
+        input.setPointerCaptureResumed(false);
+        resumed = false;
+        // crosvm goes back to the phone's own sensors about a second later.
+        if (motionSensor != null) motionSensor.stop();
     }
 
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        VmOutputRouter.get().removeListener(outputListener);
         if (keyboardGrab != null) keyboardGrab.close();
+        if (motionSensor != null) {
+            motionSensor.stop();
+            motionSensor = null;
+        }
         if (displaySource != null) {
             displaySource.shutdown();
             displaySource = null;
         }
-        if (inputForwarder != null) {
-            inputForwarder.close();
-            inputForwarder = null;
-        }
-        if (directSink != null) {
-            directSink.close();
-            directSink = null;
-        }
+        if (input != null) input.close();
+        inputForwarder = null;
         if (displayAttach != null) {
             displayAttach.stop();
             displayAttach = null;

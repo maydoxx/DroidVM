@@ -41,6 +41,7 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -48,6 +49,10 @@ import java.util.UUID;
 import java.util.function.Consumer;
 
 import cn.classfun.droidvm.R;
+import cn.classfun.droidvm.lib.daemon.ConfigurationClient;
+import cn.classfun.droidvm.lib.daemon.DaemonConnection;
+import cn.classfun.droidvm.lib.daemon.DiskOperationClient;
+import cn.classfun.droidvm.lib.store.base.DiskConfigOwnership;
 import cn.classfun.droidvm.lib.store.disk.DiskConfig;
 import cn.classfun.droidvm.lib.store.disk.DiskStore;
 import cn.classfun.droidvm.lib.store.vm.VMStore;
@@ -132,7 +137,8 @@ public final class DiskActionDialog {
             || id == R.id.menu_disk_flatten
             || id == R.id.menu_disk_reset
             || id == R.id.menu_disk_show_info
-            || id == R.id.menu_disk_clone;
+            || id == R.id.menu_disk_clone
+            || id == R.id.menu_disk_windows_tools;
     }
 
     private void performDiskAction(@NonNull DiskConfig config, @IdRes int id) {
@@ -165,6 +171,9 @@ public final class DiskActionDialog {
         } else if (id == R.id.menu_disk_change_password) {
             var intent = ChangePasswordActivity.createIntent(context, config.getId());
             launchActivity(intent);
+        } else if (id == R.id.menu_disk_windows_tools) {
+            var intent = cn.classfun.droidvm.ui.windows.WindowsDiskServiceActivity.createIntent(context, config.getId());
+            launchActivity(intent);
         }
     }
 
@@ -175,23 +184,36 @@ public final class DiskActionDialog {
      * thread.
      */
     private final class Family {
-        final DiskStore disks = new DiskStore();
-        final VMStore vms = new VMStore();
+        final DiskStore disks;
+        final VMStore vms;
         final DiskConfig self;
         final TreeShape shape;
         final Set<UUID> ids;
         final List<AttachmentCursor> cursors;
+        final ConfigurationClient.EditSession joint;
+        /** The daemon deletes registry rows, slots and image files itself. */
+        final boolean nativeDelete;
 
         Family(@NonNull DiskConfig config, @Nullable LiveRows live) {
-            if (!disks.load(context))
-                throw new IllegalStateException(
-                    context.getString(R.string.disk_dependency_update_failed));
+            this(config, live, false);
+        }
+
+        Family(@NonNull DiskConfig config, @Nullable LiveRows live, boolean jointDelete) {
+            try {
+                var client = new ConfigurationClient(request -> DaemonConnection.getInstance().request(request));
+                joint = jointDelete && client.supported() ? client.edit() : null;
+                nativeDelete = joint != null && new DiskOperationClient(
+                    request -> DaemonConnection.getInstance().request(request)).actions().contains("delete");
+                disks = joint == null ? DiskStore.loadForPlanning(context) : new DiskStore(joint.disks());
+                vms = joint == null ? DiskDependencyUpdater.loadForPlanning(context) : new VMStore(joint.vms());
+            } catch (Exception error) {
+                throw new IllegalStateException("Cannot read disk deletion configuration", error);
+            }
             var found = disks.findById(config.getId());
             if (found == null)
                 throw new IllegalStateException(
                     context.getString(R.string.disk_tree_not_registered));
             self = found;
-            vms.load(vms, context); // a missing store just means no VMs yet
             shape = TreeShape.of(disks);
             ids = shape.familyOf(self.getId());
             var inUse = VmRunningQuery.inUseAmong(
@@ -398,6 +420,22 @@ public final class DiskActionDialog {
         var path = self.getFullPath();
         var tmp = fmt("%s.reset.tmp", path);
         try {
+            var operations = new DiskOperationClient(request -> DaemonConnection.getInstance().request(request));
+            if (operations.actions().contains("reset")) {
+                // Leased, journaled replacement in the daemon; no client-side image commands.
+                var status = operations.await(operations.start(new JSONObject()
+                    .put("action", "reset").put("disk_id", self.getId().toString())));
+                if (!status.succeeded()) {
+                    fail(context.getString(R.string.disk_operation_native_failed, String.valueOf(status.message)));
+                    return;
+                }
+                mainLooper.post(() -> {
+                    Toast.makeText(context, context.getString(R.string.disk_reset_done, self.getName()), LENGTH_SHORT).show();
+                    if (onUpdate != null) onUpdate.run();
+                    if (onConfirmed != null) onConfirmed.run();
+                });
+                return;
+            }
             var parentPath = parent.getFullPath();
             String backingFormat;
             try {
@@ -472,8 +510,8 @@ public final class DiskActionDialog {
         runOnPool(() -> {
             int children = -1;
             try {
-                var store = new DiskStore();
-                if (store.load(context))
+                var store = DiskStore.loadForPlanning(context);
+                if (store.findById(config.getId()) != null)
                     children = store.childrenOf(config.getId()).size();
             } catch (Exception e) {
                 Log.w(TAG, "Failed to check disk children", e);
@@ -600,6 +638,8 @@ public final class DiskActionDialog {
             target = ImportImagesActivity.class;
         } else if (id == R.id.menu_disk_add_lxc) {
             target = ImportLxcImagesActivity.class;
+        } else if (id == R.id.menu_disk_add_windows) {
+            target = cn.classfun.droidvm.ui.windows.WindowsImageCreateActivity.class;
         } else if (id == R.id.menu_disk_add_create) {
             target = DiskCreateActivity.class;
         } else return false;
@@ -607,55 +647,79 @@ public final class DiskActionDialog {
         return true;
     }
 
-    public DiskConfig onFileImported(Uri uri) {
-        if (uri == null) return null;
+    public void onFileImported(Uri uri) {
+        onFileImported(uri, null);
+    }
+
+    /**
+     * Notify the editor on the main thread only after a confirmed registry save - or with the
+     * existing entry when the picked file is already registered, which is the disk the user
+     * means and which registering again would only refuse.
+     */
+    public void onFileImported(Uri uri, @Nullable Consumer<DiskConfig> onImported) {
+        if (uri == null) return;
         var path = resolveUriPath(context, uri);
         if (path == null || path.isEmpty()) {
             Toast.makeText(context, R.string.disk_create_error_folder_invalid, LENGTH_SHORT).show();
-            return null;
+            return;
         }
         if (!path.startsWith("/") || !path.contains("/")) {
             Toast.makeText(context, R.string.disk_create_error_folder_invalid, LENGTH_SHORT).show();
-            return null;
+            return;
         }
         var fileName = basename(path);
         var folder = dirname(path);
         var config = new DiskConfig();
         config.setName(fileName);
         config.item.set("folder", folder);
-        var store = new DiskStore();
         runOnPool(() -> {
+            var existing = findRegistered(config.getFullPath());
+            if (existing != null) {
+                attachRegistered(existing, onImported);
+                return;
+            }
             try {
-                store.load(context);
-                if (store.findByName(fileName) != null) {
-                    mainLooper.post(() -> Toast.makeText(
-                        context,
-                        R.string.disk_create_error_exists,
-                        LENGTH_SHORT
-                    ).show());
+                DiskStore.register(context, config);
+            } catch (Exception error) {
+                // Registered meanwhile (another import of the same file): use that entry.
+                var landed = findRegistered(config.getFullPath());
+                if (landed != null) {
+                    attachRegistered(landed, onImported);
                     return;
                 }
-                store.add(config);
-                store.save(context);
-            } catch (Exception ignored) {
-                mainLooper.post(() -> Toast.makeText(
-                    context,
-                    R.string.disk_create_error_folder_invalid,
-                    LENGTH_SHORT
-                ).show());
+                Log.w(TAG, "Disk registration failed or could not be confirmed", error);
+                fail(context.getString(R.string.disk_import_unconfirmed));
                 return;
             }
             mainLooper.post(() -> {
                 var str = context.getString(R.string.disk_create_success, fileName);
                 Toast.makeText(context, str, LENGTH_SHORT).show();
+                if (onImported != null) onImported.accept(config);
+                if (this.onUpdate != null) this.onUpdate.run();
             });
-            if (this.onUpdate != null)
-                this.onUpdate.run();
             // Resolve the imported image's backing chain: link/offer-to-import parents,
             // absolutize relative backing paths. Prompts (if any) come as a single dialog.
             BackingChainLinker.link(context, config.getId(), this.onUpdate);
         });
-        return config;
+    }
+
+    @Nullable
+    private DiskConfig findRegistered(@NonNull String path) {
+        try {
+            return DiskStore.loadForPlanning(context).findByPath(path);
+        } catch (Exception error) {
+            Log.w(TAG, "Cannot read the disk registry", error);
+            return null;
+        }
+    }
+
+    private void attachRegistered(@NonNull DiskConfig disk, @Nullable Consumer<DiskConfig> onImported) {
+        mainLooper.post(() -> {
+            var str = context.getString(R.string.disk_import_already_registered, disk.getName());
+            Toast.makeText(context, str, LENGTH_SHORT).show();
+            if (onImported != null) onImported.accept(disk);
+            if (this.onUpdate != null) this.onUpdate.run();
+        });
     }
 
     private void launchActivity(@NonNull Intent intent) {
@@ -681,7 +745,7 @@ public final class DiskActionDialog {
         @NonNull DiskConfig config, @Nullable LiveRows live, @Nullable Runnable onConfirmed) {
         runOnPool(() -> {
             try {
-                var fam = new Family(config, live);
+                var fam = new Family(config, live, true);
                 var self = fam.self;
                 // BFS order, self first; deletion goes leaves-first, i.e. reversed.
                 var subtree = new ArrayList<>(fam.shape.subtreeOf(self.getId()));
@@ -698,8 +762,8 @@ public final class DiskActionDialog {
                     names.add(String.valueOf(fam.shape.nameOf(id)));
                     paths.add(String.valueOf(fam.shape.pathOf(id)));
                 }
-                mainLooper.post(() ->
-                    showDeleteDialog(subtree, names, paths, isRoot, plan, onConfirmed));
+                var target = new DeleteTarget(subtree, names, paths, isRoot, plan);
+                mainLooper.post(() -> showDeleteDialog(fam, live, target, onConfirmed));
             } catch (Exception e) {
                 Log.w(TAG, "delete pre-checks failed", e);
                 fail(String.valueOf(e.getMessage()));
@@ -707,17 +771,51 @@ public final class DiskActionDialog {
         });
     }
 
+    /** What {@link #confirmDelete} settled before asking: the disks to go and the attachment moves. */
+    private static final class DeleteTarget {
+        /** BFS order, the target first; deletion runs leaves-first, i.e. reversed. */
+        final List<UUID> subtree;
+        final List<String> names;
+        final List<String> paths;
+        /** The target is a family root, so the whole tree goes. */
+        final boolean isRoot;
+        final CursorPlan plan;
+
+        DeleteTarget(
+            @NonNull List<UUID> subtree,
+            @NonNull List<String> names,
+            @NonNull List<String> paths,
+            boolean isRoot,
+            @NonNull CursorPlan plan
+        ) {
+            this.subtree = subtree;
+            this.names = names;
+            this.paths = paths;
+            this.isRoot = isRoot;
+            this.plan = plan;
+        }
+    }
+
     private void showDeleteDialog(
-        @NonNull List<UUID> subtree,
-        @NonNull List<String> names,
-        @NonNull List<String> paths,
-        boolean isRoot,
-        @NonNull CursorPlan plan,
+        @NonNull Family baseline,
+        @Nullable LiveRows live,
+        @NonNull DeleteTarget target,
         @Nullable Runnable onConfirmed
     ) {
+        var subtree = target.subtree;
+        var names = target.names;
+        var paths = target.paths;
+        var isRoot = target.isRoot;
+        var plan = target.plan;
         var layout = new LinearLayout(context);
         var checkBox = new CheckBox(context);
         checkBox.setText(R.string.disk_delete_file);
+        // Native image deletion needs the daemon's leased delete operation. Without it,
+        // registry removal uses the joint transaction and never invokes a client-side unlink.
+        if (baseline.joint != null && !baseline.nativeDelete) {
+            checkBox.setEnabled(false);
+            checkBox.setText(R.string.disk_delete_registry_only);
+        }
         int pad = (int) (16 * context.getResources().getDisplayMetrics().density);
         layout.setPadding(pad, 0, pad, 0);
         layout.addView(checkBox);
@@ -733,28 +831,72 @@ public final class DiskActionDialog {
         DialogInterface.OnClickListener onclick = (d, w) -> {
             boolean isChecked = checkBox.isChecked();
             runOnPool(() -> {
-                var store = new DiskStore();
-                if (!store.load(context) || !DiskDependencyUpdater.applyPlan(context, plan)) {
-                    fail(context.getString(R.string.disk_dependency_update_failed));
+                try {
+                    if (baseline.joint == null) DiskConfigOwnership.requireLegacy(context.getFilesDir());
+                    var current = new Family(baseline.self, live);
+                    if (!DiskPlanValidation.sameRegistry(baseline.disks, current.disks)
+                            || !DiskPlanValidation.sameCursors(baseline.cursors, current.cursors)) {
+                        fail(context.getString(R.string.disk_delete_plan_changed));
+                        return;
+                    }
+                    if (isChecked && DiskPlanValidation.hasSurvivingPathAlias(current.disks,
+                            new java.util.HashSet<>(subtree)))
+                        throw new IOException("Another disk entry still uses an image selected for deletion");
+                    if (baseline.nativeDelete) {
+                        // One leased daemon operation against the confirmed registry revision.
+                        var client = new DiskOperationClient(r -> DaemonConnection.getInstance().request(r));
+                        var request = new JSONObject().put("action", "delete")
+                            .put("disk_id", baseline.self.getId().toString()).put("delete_files", isChecked);
+                        var status = client.await(client.start(request, baseline.joint.diskRevision()));
+                        if (!status.succeeded()) throw new IOException(fmt("Native disk deletion %s: %s %s", status.state, status.errorCode, status.message));
+                    } else if (baseline.joint != null) {
+                        if (isChecked) throw new IOException("Native image deletion is unavailable");
+                        var vmDocument = DiskDependencyUpdater.applyToDocument(baseline.joint.vms(), plan);
+                        var diskDocument = baseline.joint.disks();
+                        var rows = diskDocument.getJSONArray("disks");
+                        var removed = new java.util.HashSet<>(subtree);
+                        for (int i = rows.length() - 1; i >= 0; i--)
+                            if (removed.remove(UUID.fromString(rows.getJSONObject(i).getString("id")))) rows.remove(i);
+                        if (!removed.isEmpty()) throw new IOException("Disk disappeared since confirmation");
+                        baseline.joint.save(vmDocument, diskDocument);
+                    } else {
+                        if (!DiskDependencyUpdater.applyPlan(context, plan))
+                            throw new IOException("Cannot update disk dependencies");
+                        // Do not nest the VM and disk ownership gates. Reload after the VM write
+                        // and reject disk changes before removing registry entries.
+                        DiskConfigOwnership.legacyWrite(context.getFilesDir(), () -> {
+                            var store = new DiskStore();
+                            if (!store.load(context) || !DiskPlanValidation.sameRegistry(baseline.disks, store))
+                                throw new IOException("Disk registry changed during deletion");
+                            for (int i = subtree.size() - 1; i >= 0; i--)
+                                store.removeById(subtree.get(i));
+                            if (!store.save(context)) throw new IOException("Cannot save disk registry");
+                        });
+                    }
+                } catch (Exception error) {
+                    Log.w(TAG, "Disk deletion stopped; keeping image files", error);
+                    fail(context.getString(baseline.joint == null ? R.string.disk_dependency_update_failed
+                        : R.string.disk_delete_unconfirmed));
+                    if (baseline.joint != null && this.onUpdate != null) mainLooper.post(this.onUpdate);
                     return;
                 }
-                // Registry first, leaves first. Files stay present until both VM references and
-                // the registry have been saved, so an I/O failure cannot create dangling slots.
-                for (int i = subtree.size() - 1; i >= 0; i--)
-                    store.removeById(subtree.get(i));
-                if (!store.save(context)) {
-                    fail(context.getString(R.string.disk_dependency_update_failed));
-                    return;
-                }
-                if (isChecked) {
-                    for (int i = paths.size() - 1; i >= 0; i--)
-                        runList("rm", "-f", paths.get(i));
+                boolean cleanupFailed = false;
+                if (isChecked && !baseline.nativeDelete) {
+                    for (int i = paths.size() - 1; i >= 0; i--) {
+                        try {
+                            if (!runList("rm", "-f", paths.get(i)).isSuccess()) cleanupFailed = true;
+                        } catch (Exception error) {
+                            Log.w(TAG, "Image cleanup failed after registry removal", error);
+                            cleanupFailed = true;
+                        }
+                    }
                 }
                 if (this.onUpdate != null)
                     mainLooper.post(this.onUpdate);
                 // After the registry is written, so a listener re-reading it (e.g. to redo the
                 // lock state of a disk that just lost its last overlay) sees the new truth.
                 if (onConfirmed != null) mainLooper.post(onConfirmed);
+                if (cleanupFailed) fail(context.getString(R.string.disk_delete_files_failed));
             });
         };
         new MaterialAlertDialogBuilder(context)

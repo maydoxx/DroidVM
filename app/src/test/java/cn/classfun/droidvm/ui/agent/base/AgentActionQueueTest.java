@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package cn.classfun.droidvm.ui.agent.base;
 
+import static cn.classfun.droidvm.lib.utils.StringUtils.fmt;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
-import static cn.classfun.droidvm.lib.utils.StringUtils.fmt;
+import static cn.classfun.droidvm.lib.utils.RunUtils.escapedString;
 
 import androidx.annotation.NonNull;
 
@@ -60,6 +61,11 @@ public final class AgentActionQueueTest {
 
         var actions = BaseAction.createActions(vm);
         var script = BaseAction.buildRescueScript(actions);
+        // These resources are also embedded by the daemon; both consumers use one payload.
+        assertTrue(script.startsWith(AgentScripts.PREAMBLE));
+        assertTrue(script.endsWith(AgentScripts.EPILOGUE));
+        assertTrue(script.contains(fmt("CHANGE_NORMAL_USERS='true'\n%s", AgentScripts.CHPASSWD)));
+        assertTrue(script.contains(fmt("DISK='/dev/vda'\n%s", AgentScripts.AUTOGROW)));
         assertTrue(script.indexOf("ACTION_TYPE=chpasswd")
             < script.indexOf("ACTION_TYPE=autogrow"));
         assertEquals(1, occurrences(script, "marker RESULT:OK"));
@@ -113,9 +119,11 @@ public final class AgentActionQueueTest {
         // The rescue VM owns / and is thrown away after the run; a test host is neither, so
         // keep the scratch state and the mount points the script creates inside a temp dir.
         var sandbox = Files.createTempDirectory("droidvm-agent-test");
-        script = script
-            .replace("STATE_DIR=/run/droidvm-agent", fmt("STATE_DIR=%s/state", sandbox))
-            .replace("mkdir -p /mnt /mnt-autogrow", fmt("mkdir -p %s/mnt", sandbox));
+        script = replacePreambleLine(script, "STATE_DIR=/run/droidvm-agent",
+            fmt("STATE_DIR=%s", escapedString(sandbox.resolve("state").toString().replace('\\', '/'))));
+        // Override cleanup before any action runs: the host owns its mount points.
+        script = replacePreambleLine(script, "mkdir -p /mnt /mnt-autogrow",
+            fmt("release_mounts() { :; }\nmkdir -p %s", escapedString(sandbox.resolve("mnt").toString().replace('\\', '/'))));
         var scriptFile = sandbox.resolve("rescue.sh");
         Files.writeString(scriptFile, script);
         var process = new ProcessBuilder("sh", scriptFile.toString())
@@ -124,6 +132,18 @@ public final class AgentActionQueueTest {
         var out = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
         process.waitFor();
         return out;
+    }
+
+    /**
+     * Replaces one exact piece of the daemon's preamble with its sandboxed form. The preamble
+     * comes from another repository; if a reformat there made the text stop matching, a plain
+     * replace would silently do nothing and the host would run the real mkdir and umounts, so
+     * the test fails before running anything instead.
+     */
+    private static String replacePreambleLine(String script, String target, String replacement) {
+        assertTrue(fmt("The agent preamble no longer contains \"%s\"; update the test sandbox", target),
+            script.contains(target));
+        return script.replace(target, replacement);
     }
 
     /** A queue member with a caller-supplied body, so a failure can be staged on demand. */

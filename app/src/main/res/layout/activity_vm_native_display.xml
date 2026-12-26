@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<cn.classfun.droidvm.ui.vm.display.base.CapturedPointerLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     xmlns:tools="http://schemas.android.com/tools"
     android:id="@+id/main"
@@ -9,50 +9,57 @@
     android:orientation="vertical"
     tools:context=".ui.vm.display.nativedisplay.display.VMNativeDisplayActivity">
 
-    <com.google.android.material.appbar.MaterialToolbar
-        android:id="@+id/toolbar"
-        android:layout_width="match_parent"
-        android:layout_height="?attr/actionBarSize"
-        app:navigationIcon="?attr/homeAsUpIndicator"
-        app:titleTextColor="@android:color/white" />
-
-    <LinearLayout
-        android:id="@+id/status_bar"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:background="@color/vnc_status_bar_background"
+    <cn.classfun.droidvm.lib.ui.AdaptivePairLayout
         android:gravity="center_vertical"
-        android:orientation="horizontal"
-        android:paddingHorizontal="16dp"
-        android:paddingVertical="8dp">
+        app:minPaneWidth="360dp"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content">
+        <cn.classfun.droidvm.lib.ui.WindowToolbar
+            android:id="@+id/toolbar"
+            android:layout_width="match_parent"
+            android:layout_height="?attr/actionBarSize"
+            app:navigationIcon="?attr/homeAsUpIndicator"
+            app:titleTextColor="@android:color/white" />
 
-        <View
-            android:id="@+id/status_indicator"
-            android:layout_width="10dp"
-            android:layout_height="10dp"
-            android:background="@android:color/holo_orange_dark" />
-
-        <TextView
-            android:id="@+id/tv_status"
-            android:layout_width="0dp"
+        <LinearLayout
+            android:id="@+id/status_bar"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginStart="8dp"
-            android:layout_weight="1"
-            android:fontFamily="monospace"
-            android:text="@string/native_display_connecting"
-            android:textColor="@android:color/white"
-            android:textSize="13sp" />
+            android:background="@color/vnc_background"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="16dp"
+            android:paddingVertical="2dp"
+            android:minHeight="48dp">
 
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/btn_fullscreen"
-            style="@style/Widget.Material3.Button.IconButton"
-            android:layout_width="48dp"
-            android:layout_height="48dp"
-            android:contentDescription="@string/vnc_display_fullscreen"
-            app:icon="@drawable/ic_fullscreen"
-            app:iconTint="@android:color/white" />
+            <View
+                android:id="@+id/status_indicator"
+                android:layout_width="10dp"
+                android:layout_height="10dp"
+                android:background="@android:color/holo_orange_dark" />
 
-    </LinearLayout>
+            <TextView
+                android:id="@+id/tv_status"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:layout_weight="1"
+                android:fontFamily="monospace"
+                android:text="@string/native_display_connecting"
+                android:textColor="@android:color/white"
+                android:textSize="13sp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btn_fullscreen"
+                style="@style/Widget.Material3.Button.IconButton"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:contentDescription="@string/vnc_display_fullscreen"
+                app:icon="@drawable/ic_fullscreen"
+                app:iconTint="@android:color/white" />
+
+        </LinearLayout>
+    </cn.classfun.droidvm.lib.ui.AdaptivePairLayout>
 
     <FrameLayout
         android:id="@+id/display_container"
@@ -67,6 +74,29 @@
             android:layout_width="match_parent"
             android:layout_height="match_parent"
             android:layout_gravity="center" />
+
+        <!-- Where the picture would be while it is on an external display: a dark block laid out
+             exactly as the scanout (the viewport writes both), for the user to aim touches at.
+             Not clickable, so touches go on to the container as over the picture. -->
+        <FrameLayout
+            android:id="@+id/external_block"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:layout_gravity="center"
+            android:background="@color/external_block"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/tv_external_block"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center"
+                android:gravity="center"
+                android:padding="16dp"
+                android:textColor="@color/external_block_text"
+                android:textSize="14sp" />
+
+        </FrameLayout>
 
         <!-- The guest's HARDWARE cursor, composited by Android on top of the scanout.
              virtio-gpu delivers the pointer on a separate cursor plane and crosvm hands it to us
@@ -157,6 +187,8 @@
 
     </FrameLayout>
 
+    <include layout="@layout/view_pointer_buttons" />
+
     <cn.classfun.droidvm.ui.vm.display.base.DisplayExtraKeysPanel
         android:id="@+id/extra_keys_panel"
         android:layout_width="match_parent"
@@ -171,4 +203,4 @@
         android:orientation="vertical"
         android:visibility="gone" />
 
-</LinearLayout>
+</cn.classfun.droidvm.ui.vm.display.base.CapturedPointerLayout>

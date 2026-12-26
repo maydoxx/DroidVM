@@ -2,6 +2,7 @@
 
 import java.net.URI
 import java.security.MessageDigest
+import java.util.Properties
 
 plugins {
     alias(libs.plugins.android.application)
@@ -50,8 +51,29 @@ val generatedVersionName: String = if (gitDescribe.matches(Regex(".*-0-g[0-9a-f]
 
 val generatedVersionCode: Int = gitCommitCount * 10
 
+val webUiNativeRoot = layout.buildDirectory.dir("intermediates/webui_native")
+val webUiAssetsCpp = layout.buildDirectory.file("generated/webui/webui_assets.cpp")
+
+// droidvmd's Binder/audio services need the AOSP 14 aidl generator, and the daemon's probe accepts
+// only build-tools 34.0.0's. Only native configuration checks that it is installed (see
+// checkPlatformAidl): :app is configured for every task, a unit test run or a clean included,
+// and those need no aidl. AGP installs only its own default build-tools, never this one.
+val platformAidl: File by lazy {
+    androidComponents.sdkComponents.sdkDirectory.get().asFile
+        .resolve("build-tools/34.0.0/" + if (System.getProperty("os.name").startsWith("Windows")) "aidl.exe" else "aidl")
+}
+
 println("Version name: $generatedVersionName")
 println("Version code: $generatedVersionCode")
+
+// Optional release-style signing for every build type, from the untracked
+// local.properties: droidvm.signing.storeFile / storePassword / keyAlias /
+// keyPassword. Without them the build keeps the default debug key.
+val signingProperties = Properties().apply {
+    val file = rootProject.file("local.properties")
+    if (file.isFile) file.inputStream().use { load(it) }
+}
+val signingStoreFile = signingProperties.getProperty("droidvm.signing.storeFile")
 
 android {
     namespace = "cn.classfun.droidvm"
@@ -66,6 +88,11 @@ android {
         targetSdk = 37
         versionCode = generatedVersionCode
         versionName = generatedVersionName
+        // The App and daemon embed the same creation template; no runtime asset
+        // access is needed, so the existing null-Context model tests still work.
+        buildConfigField("String", "VM_DEFAULTS_JSON", groovy.json.JsonOutput.toJson(
+            providers.fileContents(layout.projectDirectory.file("src/main/assets/data/vm-defaults.json")).asText.get()
+        ))
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
@@ -75,7 +102,26 @@ android {
             cmake {
                 cppFlags += "-std=c++20"
                 arguments += "-DANDROID_STL=c++_static"
+                arguments += "-DDROIDVM_WEB_HTTP_TRANSPORT=ON"
+                arguments += "-DDROIDVM_WEB_LWS_DIR=${webUiNativeRoot.get().dir("deps/libwebsockets").asFile.invariantSeparatorsPath}"
+                arguments += "-DDROIDVM_WEB_ASSETS_CPP=${webUiAssetsCpp.get().asFile.invariantSeparatorsPath}"
+                // Android Studio's sync configures CMake itself, outside the task graph, so on a
+                // fresh clone or after a clean prepareWebUiNative and embedWebUiAssets have not
+                // made the two inputs above yet. During a sync only, the daemon then configures
+                // without the HTTP transport and with empty assets instead of failing the sync.
+                // Builds stay strict: the extra argument changes AGP's CMake configuration hash,
+                // so a real build configures its own tree, after those tasks ran, and still fails
+                // if either input is missing.
+                if (System.getProperty("idea.sync.active") == "true") {
+                    arguments += "-DDROIDVM_WEB_SYNC_ONLY=ON"
+                }
                 arguments += "-DDROIDVM_VERSION=${versionName}"
+                arguments += "-DDROIDVM_VERSION_NAME=${versionName}"
+                arguments += "-DDROIDVM_VERSION_CODE=${versionCode}"
+                arguments += "-DDROIDVM_PACKAGE_NAME=${applicationId}"
+                arguments += "-DDROIDVM_BIN_OUTPUT_ROOT=${layout.buildDirectory.dir("intermediates/native_binaries").get().asFile.invariantSeparatorsPath}"
+                arguments += "-DDROIDVM_BUILD_PLATFORM_PROBE=ON"
+                arguments += "-DDROIDVM_AIDL=${platformAidl.invariantSeparatorsPath}"
             }
         }
     }
@@ -87,8 +133,23 @@ android {
         }
     }
 
+    signingConfigs {
+        if (signingStoreFile != null) create("droidvm") {
+            storeFile = file(signingStoreFile)
+            storePassword = signingProperties.getProperty("droidvm.signing.storePassword")
+            keyAlias = signingProperties.getProperty("droidvm.signing.keyAlias")
+            keyPassword = signingProperties.getProperty("droidvm.signing.keyPassword")
+        }
+    }
+
     buildTypes {
+        debug {
+            externalNativeBuild.cmake.arguments += "-DDROIDVM_BUILD_TYPE=debug"
+            signingConfigs.findByName("droidvm")?.let { signingConfig = it }
+        }
         release {
+            externalNativeBuild.cmake.arguments += "-DDROIDVM_BUILD_TYPE=release"
+            signingConfigs.findByName("droidvm")?.let { signingConfig = it }
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -112,6 +173,10 @@ android {
     }
     sourceSets {
         getByName("main") {
+            // The daemon owns the shared Binder contract; generate both sides from one source.
+            aidl.srcDir(rootProject.file("daemon/api/aidl"))
+            // One rescue script source for App actions and the native Agent core.
+            resources.srcDir(rootProject.file("daemon/agent/scripts"))
             // Third-party source kept in the tree rather than pulled as an artifact, in its own
             // root so that "not ours, and under its own licence" is structural. See its README.
             kotlin.srcDir("src/main/vendor")
@@ -145,6 +210,22 @@ android {
     }
 }
 
+abstract class CopyWebUiNoticesTask : DefaultTask() {
+    @get:Inject
+    abstract val fs: FileSystemOperations
+
+    @get:InputDirectory
+    abstract val sourceDir: DirectoryProperty
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun copy() {
+        fs.sync { from(sourceDir); into(outputDir) }
+    }
+}
+
 abstract class CopyNativeBinAssetsTask : DefaultTask() {
     @get:InputDirectory
     abstract val cmakeOutputDir: DirectoryProperty
@@ -152,21 +233,33 @@ abstract class CopyNativeBinAssetsTask : DefaultTask() {
     @get:OutputDirectory
     abstract val outputDir: DirectoryProperty
 
+    @get:Input
+    abstract val expectedAbis: ListProperty<String>
+
+    // AGP strips only jniLibs; executables shipped as assets keep their debug info otherwise.
+    // The unstripped build stays in cmakeOutputDir for symbolization. Only the NDK's llvm-strip
+    // is an input, by content: declaring the whole NDK made Gradle fingerprint gigabytes here.
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val llvmStrip: RegularFileProperty
+
     @TaskAction
     fun copy() {
+        val strip = llvmStrip.get().asFile
         val outDir = outputDir.get().asFile
-        outDir.deleteRecursively()
         val cmakeDir = cmakeOutputDir.get().asFile
-        if (!cmakeDir.exists()) return
-        val binaries = setOf("droidvm", "daemon")
-        cmakeDir.walkTopDown()
-            .filter { it.name in binaries && it.isFile }
-            .forEach { src ->
-                val abi = src.parentFile.name
-                val dest = File(outDir, "bin/$abi/${src.name}")
-                dest.parentFile.mkdirs()
-                src.copyTo(dest, overwrite = true)
-            }
+        val binaries = setOf("droidvm", "daemon", "droidvmd")
+        val inputs = expectedAbis.get().flatMap { abi -> binaries.map { name -> File(cmakeDir, "$abi/$name") } }
+        inputs.forEach { require(it.isFile && it.length() > 0) { "Missing native binary: $it" } }
+        outDir.deleteRecursively()
+        inputs.forEach { src ->
+            val dest = File(outDir, "bin/${src.parentFile.name}/${src.name}")
+            dest.parentFile.mkdirs()
+            val process = ProcessBuilder(strip.absolutePath, "--strip-unneeded", "-o", dest.absolutePath, src.absolutePath)
+                .redirectErrorStream(true).start()
+            val output = process.inputStream.bufferedReader().readText()
+            require(process.waitFor() == 0 && dest.length() > 0) { "llvm-strip failed for $src: $output" }
+        }
     }
 }
 
@@ -301,6 +394,91 @@ abstract class FetchTerminalFontTask : DefaultTask() {
 
 val prebuiltRootDir = rootProject.layout.projectDirectory.dir("DroidVM-Prebuilt-Root")
 val prebuiltsSubmoduleDir = rootProject.layout.projectDirectory.dir("app/src/main/assets/prebuilts")
+
+// One production bundle shared by both build types and ABIs. These tasks are
+// dependencies of native configuration, not preBuild: Java-only tests need no Node.
+// No dependency downloads occur inside CMake or on an Android device.
+val webUiDir = rootProject.layout.projectDirectory.dir("webui")
+val webUiScripts = rootProject.layout.projectDirectory.dir("scripts/webui")
+val windowsHost = System.getProperty("os.name").startsWith("Windows")
+val webUiNpm = providers.gradleProperty("webuiNpm").orElse(if (windowsHost) "npm.cmd" else "npm")
+val webUiNode = providers.gradleProperty("webuiNode").orElse("node")
+val webUiPython = providers.gradleProperty("webuiPython").orElse(if (windowsHost) "python" else "python3")
+val webUiOffline = gradle.startParameter.isOffline
+fun npmCommand(vararg args: String): List<String> =
+    (if (windowsHost) listOf("cmd", "/d", "/c", webUiNpm.get()) else listOf(webUiNpm.get())) + args
+
+val installWebUiDependencies = tasks.register<Exec>("installWebUiDependencies") {
+    description = "Install locked WebUI build dependencies (Node 24 required)"
+    workingDir(webUiDir)
+    inputs.files(webUiDir.file("package.json"), webUiDir.file("package-lock.json"))
+    inputs.property("npm", webUiNpm)
+    outputs.dir(webUiDir.dir("node_modules"))
+    commandLine(npmCommand("ci", "--engine-strict", "--no-audit", "--no-fund") + if (webUiOffline) listOf("--offline") else emptyList())
+}
+val buildWebUi = tasks.register<Exec>("buildWebUi") {
+    description = "Check and build the production WebUI without development fixtures"
+    dependsOn(installWebUiDependencies)
+    workingDir(webUiDir)
+    inputs.files(fileTree(webUiDir) {
+        exclude("node_modules/**", "dist/**", "test-results/**", "playwright-report/**", ".gitignore", "README.md")
+    })
+    inputs.dir(rootProject.file("contracts/webui"))
+    inputs.property("npm", webUiNpm)
+    outputs.dir(webUiDir.dir("dist"))
+    commandLine(npmCommand("run", "build"))
+}
+val embedWebUiAssets = tasks.register<Exec>("embedWebUiAssets") {
+    description = "Embed immutable production assets and deterministic gzip into droidvmd"
+    dependsOn(buildWebUi)
+    inputs.dir(webUiDir.dir("dist"))
+    inputs.file(webUiScripts.file("embed-assets.mjs"))
+    inputs.property("node", webUiNode)
+    outputs.file(webUiAssetsCpp)
+    workingDir(rootDir)
+    commandLine(webUiNode.get(), webUiScripts.file("embed-assets.mjs").asFile.absolutePath,
+        "--dist", webUiDir.dir("dist").asFile.absolutePath, "--output", webUiAssetsCpp.get().asFile.absolutePath)
+}
+// The downloaded archives are a cache, not a build output: kept out of app/build, a clean does not
+// lose them, so an --offline build still works after it. Shared by every checkout of this project;
+// fetch_deps.py checks each archive's SHA-256 before every use and fetches it again if it is bad.
+val webUiDownloadCache = File(gradle.gradleUserHomeDir, "caches/droidvm/downloads")
+val prepareWebUiNative = tasks.register<Exec>("prepareWebUiNative") {
+    description = "Prepare checksum-verified libwebsockets sources for the APK"
+    inputs.files(webUiScripts.file("native-probe/fetch_deps.py"), webUiScripts.file("native-probe/dependencies.json"))
+    inputs.property("python", webUiPython)
+    outputs.dir(webUiNativeRoot.map { it.dir("deps") })
+    workingDir(rootDir)
+    commandLine(listOf(webUiPython.get(), webUiScripts.file("native-probe/fetch_deps.py").asFile.absolutePath,
+        "--output", webUiNativeRoot.get().asFile.absolutePath, "--cache", webUiDownloadCache.absolutePath) +
+        if (webUiOffline) listOf("--offline") else emptyList())
+}
+val generateWebUiNotices = tasks.register<Exec>("generateWebUiNotices") {
+    description = "Retain WebUI and libwebsockets upstream license notices in APK assets"
+    dependsOn(installWebUiDependencies, prepareWebUiNative)
+    inputs.files(webUiDir.file("package-lock.json"), webUiScripts.file("third-party-notices.mjs"),
+        webUiScripts.file("native-probe/dependencies.json"))
+    inputs.dir(webUiScripts.dir("licenses"))
+    inputs.property("node", webUiNode)
+    outputs.file(layout.buildDirectory.file("generated/webui_notices/licenses/webui-third-party.txt"))
+    workingDir(rootDir)
+    commandLine(webUiNode.get(), webUiScripts.file("third-party-notices.mjs").asFile.absolutePath,
+        "--modules", webUiDir.dir("node_modules").asFile.absolutePath,
+        "--lws", webUiNativeRoot.get().dir("deps/libwebsockets").asFile.absolutePath,
+        "--output", layout.buildDirectory.file("generated/webui_notices/licenses/webui-third-party.txt").get().asFile.absolutePath)
+}
+val checkPlatformAidl = tasks.register("checkPlatformAidl") {
+    description = "Fail native configuration early, with the fix, when build-tools 34.0.0 is missing"
+    val aidl = platformAidl
+    doLast {
+        require(aidl.isFile) {
+            "Install Android SDK build-tools 34.0.0: droidvmd requires its AIDL compiler for Binder/audio services ($aidl)"
+        }
+    }
+}
+tasks.matching { it.name.startsWith("configureCMake") || it.name.startsWith("buildCMake") || (it.name.startsWith("externalNativeBuild") && !it.name.startsWith("externalNativeBuildClean")) }
+    .configureEach { dependsOn(checkPlatformAidl, prepareWebUiNative, embedWebUiAssets) }
+
 val regenPrebuilts = tasks.register<RegenPrebuiltsTask>("regenPrebuilts") {
     description = "Regenerate prebuilts from DroidVM-Prebuilt-Root if it exists and has auto-build/ content"
     prebuiltRoot.set(prebuiltRootDir)
@@ -320,9 +498,26 @@ val regenPrebuilts = tasks.register<RegenPrebuiltsTask>("regenPrebuilts") {
 // dependency of every JVM unit test run as well, and packing an APK payload is not something a
 // test of the rules engine should wait for.
 
+// The ABIs whose executables the external native build produces. Android Studio's Run passes the
+// device's ABIs as android.injected.build.abi, and with android.buildOnlyTargetAbi (on by default)
+// AGP then builds native code for only the first of them that abiFilters allows; requiring every
+// abiFilter there failed the normal IDE run, or packaged another ABI's stale binaries.
+val builtNativeAbis: Provider<List<String>> = providers.gradleProperty("android.injected.build.abi").map { injected ->
+    val filters = android.defaultConfig.ndk.abiFilters
+    val onlyTarget = providers.gradleProperty("android.buildOnlyTargetAbi").orNull?.toBoolean() ?: true
+    val target = injected.split(",").map { it.trim() }.firstOrNull { it in filters }
+    if (onlyTarget && target != null) listOf(target) else filters.sorted()
+}.orElse(provider { android.defaultConfig.ndk.abiFilters.sorted() })
+
 androidComponents {
     onVariants { variant ->
         val variantName = variant.name.replaceFirstChar { it.uppercase() }
+        val copyWebUiNotices = tasks.register<CopyWebUiNoticesTask>("copyWebUiNotices${variantName}") {
+            dependsOn(generateWebUiNotices)
+            sourceDir.set(layout.buildDirectory.dir("generated/webui_notices"))
+            outputDir.set(layout.buildDirectory.dir("generated/webui_notice_assets/${variant.name}"))
+        }
+        variant.sources.assets?.addGeneratedSourceDirectory(copyWebUiNotices, CopyWebUiNoticesTask::outputDir)
         val unpackComptimeTask = tasks.register<UnpackComptimeJniLibsTask>(
             "unpackComptimeJniLibs${variantName}"
         ) {
@@ -337,9 +532,15 @@ androidComponents {
         variant.sources.jniLibs?.addGeneratedSourceDirectory(
             unpackComptimeTask, UnpackComptimeJniLibsTask::outputDir
         )
-        // The other reader of the prebuilts dir. Declared here rather than on preBuild so that a
+        // The other readers of the prebuilts dir (asset merge, and release lint-vital, which models
+        // and analyzes the assets source set). Declared here rather than on preBuild so that a
         // unit test run never packs anything.
-        tasks.matching { it.name == "merge${variantName}Assets" }
+        val prebuiltReaders = setOf(
+            "merge${variantName}Assets",
+            "generate${variantName}LintVitalReportModel",
+            "lintVitalAnalyze${variantName}",
+        )
+        tasks.matching { it.name in prebuiltReaders }
             .configureEach { dependsOn(regenPrebuilts) }
         val fetchFontTask = tasks.register<FetchTerminalFontTask>(
             "fetchTerminalFont${variantName}"
@@ -359,9 +560,18 @@ androidComponents {
             dependsOn("externalNativeBuild${variantName}")
             cmakeOutputDir.set(
                 layout.buildDirectory.dir(
-                    "intermediates/cmake/${variant.name}/obj"
+                    "intermediates/native_binaries/${variant.buildType}"
                 )
             )
+            expectedAbis.set(builtNativeAbis)
+            // The llvm-strip of whichever host toolchain the NDK carries, looked up when the task
+            // runs.
+            llvmStrip.set(androidComponents.sdkComponents.ndkDirectory.map { ndk ->
+                val prebuilt = ndk.dir("toolchains/llvm/prebuilt")
+                prebuilt.asFile.listFiles().orEmpty().sortedBy { it.name }
+                    .flatMap { host -> listOf("llvm-strip.exe", "llvm-strip").map { prebuilt.file("${host.name}/bin/$it") } }
+                    .firstOrNull { it.asFile.isFile } ?: error("llvm-strip not found under ${prebuilt.asFile}")
+            })
             outputDir.set(
                 layout.buildDirectory.dir(
                     "generated/droidvm_assets/${variant.name}"
@@ -388,6 +598,9 @@ dependencies {
     implementation(libs.libsu.core)
     implementation(libs.libsu.nio)
     implementation(libs.libsu.service)
+    implementation(libs.shizuku.api)
+    implementation(libs.shizuku.provider)
+    implementation(libs.hiddenapibypass)
     // The renderer itself lives in src/main/vendor; these are what it needs.
     implementation(libs.markdown.parser)
     implementation(libs.kotlinx.collections.immutable)
@@ -400,6 +613,7 @@ dependencies {
     implementation(libs.termux.emulator)
     implementation(libs.termux.view)
     testImplementation(libs.junit)
+    testImplementation(libs.json.jvm) // Real org.json behavior in local IPC contract tests.
     annotationProcessor(libs.auto.service)
     androidTestImplementation(libs.espresso.core)
     androidTestImplementation(libs.ext.junit)

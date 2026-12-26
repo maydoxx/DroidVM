@@ -10,12 +10,14 @@ import static cn.classfun.droidvm.lib.utils.StringUtils.fmt;
 import android.annotation.SuppressLint;
 import android.content.Context;
 import android.content.DialogInterface;
+import android.os.Vibrator;
 import android.view.Menu;
 import android.view.View;
 import android.view.LayoutInflater;
 import android.widget.LinearLayout;
 import android.widget.PopupMenu;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -32,6 +34,9 @@ import cn.classfun.droidvm.R;
 import cn.classfun.droidvm.lib.data.HostAudioDevices;
 import cn.classfun.droidvm.lib.store.base.DataItem;
 import cn.classfun.droidvm.lib.data.HostCameraDevices;
+import cn.classfun.droidvm.lib.store.enums.EnumPicker.EnumPickerChanged;
+import cn.classfun.droidvm.lib.store.vm.Gnss;
+import cn.classfun.droidvm.lib.store.vm.GnssSource;
 import cn.classfun.droidvm.lib.store.vm.PeripheralType;
 import cn.classfun.droidvm.lib.store.vm.SoundBuffer;
 import cn.classfun.droidvm.lib.store.vm.SoundMode;
@@ -43,6 +48,7 @@ import cn.classfun.droidvm.lib.store.vm.VMXhciConfig;
 import cn.classfun.droidvm.lib.ui.MenuDialogBuilder;
 import cn.classfun.droidvm.ui.usb.UsbHostDeviceInfo;
 import cn.classfun.droidvm.ui.usb.UsbRuleLayer;
+import cn.classfun.droidvm.ui.usb.UsbClasses;
 import cn.classfun.droidvm.ui.usb.UsbRuleEditDialog;
 import cn.classfun.droidvm.ui.usb.UsbRuleZoneDialog;
 import cn.classfun.droidvm.ui.vm.edit.peripheral.XhciBindingDiff.Row;
@@ -97,6 +103,10 @@ public final class VMPeripheralEditAdapter extends CardItemAdapter<VMPeripheralE
     private Consumer<Runnable> micPermissionGate;
     /** Asks for CAMERA before a camera device is added, and drops the add if refused. */
     private Consumer<Runnable> cameraPermissionGate;
+    /** Asks for location before a GNSS receiver is added, and drops the add if refused. */
+    private Consumer<Runnable> locationPermissionGate;
+    /** Told after a row that only works with the VPU on is added; set by the tab. */
+    private Runnable onVpuPeripheralAdded;
     // What the phone reported last time we looked, so binding a row is not a binder call each
     // time it scrolls past. Dropped by refreshHostDevices().
     private List<HostAudioDevices.Entry> outputCache;
@@ -120,6 +130,20 @@ public final class VMPeripheralEditAdapter extends CardItemAdapter<VMPeripheralE
         this.cameraPermissionGate = gate;
     }
 
+    public void setLocationPermissionGate(@Nullable Consumer<Runnable> gate) {
+        this.locationPermissionGate = gate;
+    }
+
+    /**
+     * Called once a {@link PeripheralType#needsVpu()} row has been added, so the tab can make
+     * sure the VM it is being added to actually attaches it -- the graphics tab's VPU switch.
+     * The adapter owns rows, not the rest of the config, so it says what happened rather than
+     * reaching across.
+     */
+    public void setOnVpuPeripheralAdded(@Nullable Runnable listener) {
+        this.onVpuPeripheralAdded = listener;
+    }
+
     void setXhciHost(@Nullable XhciHost host) {
         this.xhciHost = host;
     }
@@ -141,6 +165,8 @@ public final class VMPeripheralEditAdapter extends CardItemAdapter<VMPeripheralE
         // the moment it is added to PeripheralType.
         var menu = new PopupMenu(context, null).getMenu();
         for (var type : PeripheralType.values()) {
+            if (type == PeripheralType.SCREEN_ROTATION && (hasType(type)
+                || (xhciHost != null && xhciHost.backend() == VMBackend.QEMU))) continue;
             var item = menu.add(Menu.NONE, type.ordinal(), type.ordinal(),
                 type.getDisplayString(context));
             item.setIcon(type.getIconId());
@@ -162,6 +188,57 @@ public final class VMPeripheralEditAdapter extends CardItemAdapter<VMPeripheralE
                 appendItem(VMPeripheralConfig.createDefaultVirtioSound().item);
                 return;
             }
+            if (type == PeripheralType.VIRTIO_GYROSCOPE) {
+                // crosvm has one motion device; a second row would be a device that never exists.
+                if (hasGyroscope()) {
+                    Toast.makeText(context, R.string.edit_vm_peripheral_gyroscope_once,
+                        Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                appendItem(VMPeripheralConfig.createDefaultGyroscope().item);
+                return;
+            }
+            if (type == PeripheralType.SCREEN_ROTATION) {
+                if (hasType(type)) return;
+                var config = new VMPeripheralConfig(DataItem.newObject());
+                config.setType(type);
+                appendItem(config.item);
+                return;
+            }
+            if (type == PeripheralType.GOLDFISH_BATTERY) {
+                // One per VM: crosvm has one battery device, and the phone one battery to mirror.
+                if (hasType(PeripheralType.GOLDFISH_BATTERY)) {
+                    Toast.makeText(context, R.string.edit_vm_peripheral_battery_once,
+                        Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                var config = new VMPeripheralConfig(DataItem.newObject());
+                config.setType(type);
+                appendItem(config.item);
+                return;
+            }
+            if (type == PeripheralType.VIRTIO_VIBRATOR) {
+                // One per VM: the phone has one motor, and the guest one device to drive it.
+                if (hasType(PeripheralType.VIRTIO_VIBRATOR)) {
+                    Toast.makeText(context, R.string.edit_vm_peripheral_vibrator_once,
+                        Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                var config = new VMPeripheralConfig(DataItem.newObject());
+                config.setType(type);
+                appendItem(config.item);
+                return;
+            }
+            if (type == PeripheralType.VIRTIO_GNSS) {
+                // One receiver per VM: the guest has one port of that name.
+                if (hasType(PeripheralType.VIRTIO_GNSS)) {
+                    Toast.makeText(context, R.string.edit_vm_peripheral_gnss_once,
+                        Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                appendItem(VMPeripheralConfig.createDefaultGnss().item);
+                return;
+            }
             if (type == PeripheralType.XHCI_USB) {
                 // Through the tab, because minting the id is also what moves the VM's counter
                 // past it: a controller that handed itself one could hand out the same id twice.
@@ -175,19 +252,33 @@ public final class VMPeripheralEditAdapter extends CardItemAdapter<VMPeripheralE
             var config = new VMPeripheralConfig(DataItem.newObject());
             config.setType(type);
             appendItem(config.item);
+            // A virtio-media camera is attached only while the VM's VPU switch is on, and adding
+            // one while it is off would write a row that is skipped at boot. The tab turns the
+            // switch on and says so.
+            if (type.needsVpu() && onVpuPeripheralAdded != null) onVpuPeripheralAdded.run();
         };
         // A camera is gated on consent rather than merely asking for it: without the grant the
         // device could be listed but never opened, so adding one anyway would write a config that
         // is guaranteed to disappoint.
-        if (type == PeripheralType.VIRTIO_CAMERA) {
+        if (type == PeripheralType.VIRTIO_CAMERA || type == PeripheralType.USB_CAMERA) {
             if (cameraPermissionGate != null) cameraPermissionGate.accept(add);
+            else add.run();
+            return;
+        }
+        // The same for a GNSS receiver, on location: without it the receiver never has a fix.
+        if (type == PeripheralType.VIRTIO_GNSS) {
+            if (locationPermissionGate != null) locationPermissionGate.accept(add);
             else add.run();
             return;
         }
         // Anything that can capture needs the host mic permission asked for, and the two sound
         // kinds both start with a microphone on them. A USB controller captures nothing itself
-        // -- what hangs off it is the host's device, already the host's to grant.
-        if (type != PeripheralType.XHCI_USB && micPermissionGate != null) {
+        // -- what hangs off it is the host's device, already the host's to grant -- and the motion
+        // sensors read the phone's sensors and the vibrator only plays on its motor, neither of
+        // which needs a permission.
+        if (type != PeripheralType.SCREEN_ROTATION && type != PeripheralType.XHCI_USB && type != PeripheralType.VIRTIO_GYROSCOPE
+            && type != PeripheralType.VIRTIO_VIBRATOR && type != PeripheralType.GOLDFISH_BATTERY
+            && micPermissionGate != null) {
             micPermissionGate.accept(add);
             return;
         }
@@ -205,8 +296,14 @@ public final class VMPeripheralEditAdapter extends CardItemAdapter<VMPeripheralE
         holder.groupVirtioSound.setVisibility(type == PeripheralType.VIRTIO_SOUND ? VISIBLE : GONE);
         holder.groupIntelHda.setVisibility(type == PeripheralType.INTEL_HDA ? VISIBLE : GONE);
         holder.groupVirtioCamera.setVisibility(
-            type == PeripheralType.VIRTIO_CAMERA ? VISIBLE : GONE);
+            type == PeripheralType.VIRTIO_CAMERA || type == PeripheralType.USB_CAMERA ? VISIBLE : GONE);
         holder.groupXhci.setVisibility(type == PeripheralType.XHCI_USB ? VISIBLE : GONE);
+        holder.groupVirtioGyroscope.setVisibility(
+            type == PeripheralType.VIRTIO_GYROSCOPE ? VISIBLE : GONE);
+        holder.groupVirtioGnss.setVisibility(type == PeripheralType.VIRTIO_GNSS ? VISIBLE : GONE);
+        // The one-line note under a device with no settings: the vibrator's, and the battery's.
+        holder.tvVibratorNote.setVisibility(type == PeripheralType.VIRTIO_VIBRATOR
+            || type == PeripheralType.GOLDFISH_BATTERY ? VISIBLE : GONE);
 
         switch (type) {
             case VIRTIO_SOUND:
@@ -216,10 +313,30 @@ public final class VMPeripheralEditAdapter extends CardItemAdapter<VMPeripheralE
                 bindIntelHda(holder, peripheral);
                 break;
             case VIRTIO_CAMERA:
+            case USB_CAMERA:
                 bindVirtioCamera(holder, peripheral);
                 break;
             case XHCI_USB:
                 bindXhci(holder, peripheral, position);
+                break;
+            case VIRTIO_GYROSCOPE:
+                bindGyroscope(holder, peripheral);
+                break;
+            case VIRTIO_GNSS:
+                bindGnss(holder, peripheral);
+                break;
+            case VIRTIO_VIBRATOR:
+                holder.tvWarning.setVisibility(GONE);
+                var motor = context.getSystemService(Vibrator.class);
+                holder.tvVibratorNote.setText(motor != null && motor.hasVibrator()
+                    ? R.string.edit_vm_vibrator_note : R.string.edit_vm_vibrator_note_none);
+                break;
+            case SCREEN_ROTATION:
+                holder.tvWarning.setVisibility(GONE);
+                break;
+            case GOLDFISH_BATTERY:
+                holder.tvWarning.setVisibility(GONE);
+                holder.tvVibratorNote.setText(R.string.edit_vm_battery_note);
                 break;
         }
 
@@ -418,6 +535,77 @@ public final class VMPeripheralEditAdapter extends CardItemAdapter<VMPeripheralE
         });
     }
 
+    private void bindGyroscope(
+        @NonNull VMPeripheralEditViewHolder holder, @NonNull VMPeripheralConfig peripheral
+    ) {
+        // The card's shared warning line belongs to the host-endpoint cards.
+        holder.tvWarning.setVisibility(GONE);
+        // Detached first: a recycled row would otherwise write this row's value into the last one.
+        holder.swGyroscopeCorrect.setOnCheckedChangeListener(null);
+        holder.swGyroscopeCorrect.setChecked(peripheral.getCorrect());
+        holder.swGyroscopeCorrect.setOnCheckedChangeListener((button, checked) -> {
+            int pos = holder.getBindingAdapterPosition();
+            if (pos == RecyclerView.NO_POSITION) return;
+            new VMPeripheralConfig(items.get(pos)).setCorrect(checked);
+        });
+        holder.swGyroscopeMagnetometer.setOnCheckedChangeListener(null);
+        holder.swGyroscopeMagnetometer.setChecked(peripheral.getMagnetometer());
+        holder.swGyroscopeMagnetometer.setOnCheckedChangeListener((button, checked) -> {
+            int pos = holder.getBindingAdapterPosition();
+            if (pos == RecyclerView.NO_POSITION) return;
+            new VMPeripheralConfig(items.get(pos)).setMagnetometer(checked);
+        });
+    }
+
+    private boolean hasGyroscope() {
+        return hasType(PeripheralType.VIRTIO_GYROSCOPE);
+    }
+
+    private boolean hasType(@NonNull PeripheralType type) {
+        for (int i = 0; i < items.size(); i++)
+            if (new VMPeripheralConfig(items.get(i)).getType() == type) return true;
+        return false;
+    }
+
+    /** What [source] comes to on this phone, said on the card. */
+    private int gnssNoteFor(@NonNull GnssSource source) {
+        boolean receiver = Gnss.hostHasReceiver(context);
+        var resolved = source.resolve(receiver);
+        return resolved == GnssSource.AUTO ? R.string.edit_vm_gnss_note_auto
+            : resolved == GnssSource.RECEIVER ? R.string.edit_vm_gnss_note_receiver
+            : receiver ? R.string.edit_vm_gnss_note_location
+            : R.string.edit_vm_gnss_note_no_receiver;
+    }
+
+    /**
+     * The GNSS card: where the receiver's fixes come from, and whether they say they are
+     * simulated. The note names what AUTO comes to on this phone, because "automatic" alone does
+     * not say whether the guest gets the sky or only a position.
+     */
+    private void bindGnss(
+        @NonNull VMPeripheralEditViewHolder holder, @NonNull VMPeripheralConfig peripheral
+    ) {
+        holder.tvWarning.setVisibility(GONE);
+        // Detached first: configure() fires the listener, and on a recycled row that is the last
+        // bind's -- it would write this row's value into another and touch the list mid-layout.
+        holder.btnGnssSource.setOnValueChangedListener((EnumPickerChanged<Enum<?>>) null);
+        holder.btnGnssSource.configure(GnssSource.class, peripheral.getGnssSource());
+        holder.tvGnssNote.setText(gnssNoteFor(peripheral.getGnssSource()));
+        holder.btnGnssSource.setOnValueChangedListener((oldVal, newVal) -> {
+            int pos = holder.getBindingAdapterPosition();
+            if (pos == RecyclerView.NO_POSITION) return;
+            new VMPeripheralConfig(items.get(pos)).setGnssSource((GnssSource) newVal);
+            holder.tvGnssNote.setText(gnssNoteFor((GnssSource) newVal));
+        });
+        holder.swGnssSimulated.setOnCheckedChangeListener(null);
+        holder.swGnssSimulated.setChecked(peripheral.getGnssMarkSimulated());
+        holder.swGnssSimulated.setOnCheckedChangeListener((button, checked) -> {
+            int pos = holder.getBindingAdapterPosition();
+            if (pos == RecyclerView.NO_POSITION) return;
+            new VMPeripheralConfig(items.get(pos)).setGnssMarkSimulated(checked);
+        });
+    }
+
     /**
      * The controller card: which controller it is, what the rules bind to it, and how many root
      * ports it offers.
@@ -490,8 +678,9 @@ public final class VMPeripheralEditAdapter extends CardItemAdapter<VMPeripheralE
             // afterwards: a rule bound to this card has exactly one place to send a device, and
             // it is the controller the card is.
             UsbRuleZoneDialog.show(context, xhciHost.hostDevices(),
-                (layer, deviceId, port) -> {
-                    store.add(id, layer, new Row(deviceId, port, null, id));
+                (layer, deviceId, port, cls) -> {
+                    store.add(id, layer, cls != null ? Row.ofClass(cls, null, id)
+                        : new Row(deviceId, port, null, id));
                     notifyItemChangedSafe(holder.getBindingAdapterPosition());
                 });
         });
@@ -528,7 +717,13 @@ public final class VMPeripheralEditAdapter extends CardItemAdapter<VMPeripheralE
             value.setText(rowLabel(layer, row));
             // Every row, the catch-all one included: it matches everything and so has nothing
             // to pick, but the dialog is still where deleting a rule lives.
-            value.setOnClickListener(v -> UsbRuleEditDialog.edit(context, layer,
+            if (layer.hasClass) {
+                // The class is the whole rule; the row's own button deletes it.
+                value.setOnClickListener(v -> UsbClasses.pick(context, row.cls, cls -> {
+                    store.replace(controllerId, layer, index, row.withClass(cls));
+                    notifyItemChangedSafe(holder.getBindingAdapterPosition());
+                }));
+            } else value.setOnClickListener(v -> UsbRuleEditDialog.edit(context, layer,
                 xhciHost.hostDevices(), row.id, row.port, new UsbRuleEditDialog.Listener() {
                     @Override
                     public void onConfirm(@Nullable String id, @Nullable String port) {
@@ -568,6 +763,9 @@ public final class VMPeripheralEditAdapter extends CardItemAdapter<VMPeripheralE
             case DEVICE:
                 return context.getString(R.string.usb_rules_row_device_fmt,
                     deviceName(id), id);
+            case CLASS:
+                return context.getString(R.string.usb_rules_match_class_fmt,
+                    UsbClasses.label(context, row.cls));
             default:
                 return context.getString(R.string.usb_rules_any_device);
         }
@@ -828,7 +1026,7 @@ public final class VMPeripheralEditAdapter extends CardItemAdapter<VMPeripheralE
         var stored = new ArrayList<String>();
         // Leaving it to the platform is a real answer, and the first one: most endpoints want
         // exactly that.
-        labels.add(context.getString(R.string.edit_vm_sound_purpose_unset));
+        labels.add(context.getString(SoundPurpose.unsetTitleFor(attribute)));
         stored.add("");
         for (var choice : choices) {
             labels.add(context.getString(choice.titleId));

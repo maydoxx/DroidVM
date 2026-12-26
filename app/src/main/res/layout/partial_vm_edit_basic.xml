@@ -11,55 +11,97 @@
         android:layout_height="wrap_content"
         android:title="@string/create_vm_category_basic">
 
-        <cn.classfun.droidvm.ui.widgets.row.TextInputRowWidget
-            android:id="@+id/input_name"
+        <cn.classfun.droidvm.lib.ui.AdaptiveFormRows
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:hint="@string/create_vm_name_hint"
-            android:icon="@drawable/ic_edit"
-            android:inputType="text" />
+            android:layout_height="wrap_content">
+            <cn.classfun.droidvm.ui.widgets.row.TextInputRowWidget
+                android:id="@+id/input_name"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:hint="@string/create_vm_name_hint"
+                android:icon="@drawable/ic_edit"
+                android:inputType="text" />
 
-        <cn.classfun.droidvm.ui.widgets.row.TextInputRowWidget
-            android:id="@+id/input_memory"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:hint="@string/create_vm_memory_hint"
-            android:icon="@drawable/ic_memory"
-            android:inputType="number"
-            app:ti_max="64GiB"
-            app:ti_min="32MiB"
-            app:ti_mode="size"
-            app:ti_precision="1MiB" />
+            <cn.classfun.droidvm.ui.widgets.row.TextInputRowWidget
+                android:id="@+id/input_memory"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:hint="@string/create_vm_memory_hint"
+                android:icon="@drawable/ic_memory"
+                android:inputType="number"
+                app:ti_max="64GiB"
+                app:ti_min="32MiB"
+                app:ti_mode="size"
+                app:ti_precision="1MiB" />
 
-        <!-- The icon button opens the per-vCPU affinity editor: its row list is a
-             function of this field's value, so it reads the count on open instead
-             of tracking edits to it. -->
-        <cn.classfun.droidvm.ui.widgets.row.TextInputRowWidget
-            android:id="@+id/input_cpu"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:hint="@string/create_vm_cpu_hint"
-            android:icon="@drawable/ic_cpu"
-            android:inputType="number"
-            app:ti_iconButtonHint="@string/create_vm_cpu_affinity_title"
-            app:ti_iconButtonIcon="@drawable/ic_tune"
-            app:ti_max="64"
-            app:ti_min="1"
-            app:ti_mode="number" />
+            <cn.classfun.droidvm.ui.widgets.row.SwitchRowWidget
+                android:id="@+id/sw_memory_auto"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:icon="@drawable/ic_memory"
+                android:subtitle="@string/create_vm_memory_auto_hint"
+                android:text="@string/create_vm_memory_auto" />
 
-        <cn.classfun.droidvm.ui.widgets.row.ChooseRowWidget
-            android:id="@+id/choose_backend"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:icon="@drawable/ic_application_cog"
-            android:text="@string/create_vm_backend" />
+            <!-- The icon button opens the per-vCPU affinity editor: its row list is a
+                 function of this field's value, so it reads the count on open instead
+                 of tracking edits to it. -->
+            <cn.classfun.droidvm.ui.widgets.row.TextInputRowWidget
+                android:id="@+id/input_cpu"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:hint="@string/create_vm_cpu_hint"
+                android:icon="@drawable/ic_cpu"
+                android:inputType="number"
+                app:ti_iconButtonHint="@string/create_vm_cpu_affinity_title"
+                app:ti_iconButtonIcon="@drawable/ic_tune"
+                app:ti_max="64"
+                app:ti_min="1"
+                app:ti_mode="number" />
 
-        <cn.classfun.droidvm.ui.widgets.row.ChooseRowWidget
-            android:id="@+id/choose_hypervisor"
+            <cn.classfun.droidvm.ui.widgets.row.ChooseRowWidget
+                android:id="@+id/choose_backend"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:icon="@drawable/ic_application_cog"
+                android:text="@string/create_vm_backend" />
+
+            <cn.classfun.droidvm.ui.widgets.row.ChooseRowWidget
+                android:id="@+id/choose_hypervisor"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:icon="@drawable/ic_cellphone_cog"
+                android:text="@string/create_vm_hypervisor" />
+
+            <cn.classfun.droidvm.ui.widgets.row.ChooseRowWidget
+                android:id="@+id/choose_virtio_transport"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:icon="@drawable/ic_cpu"
+                android:text="@string/create_vm_virtio_transport" />
+        </cn.classfun.droidvm.lib.ui.AdaptiveFormRows>
+
+        <!-- CUSTOM: the device classes that go to virtio-mmio; the rest stay on PCI. -->
+        <LinearLayout
+            android:id="@+id/virtio_mmio_options"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:icon="@drawable/ic_cellphone_cog"
-            android:text="@string/create_vm_hypervisor" />
+            android:orientation="vertical"
+            android:paddingHorizontal="16dp"
+            android:visibility="gone">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/create_vm_virtio_mmio_hint"
+                android:textColor="?attr/colorOnSurfaceVariant"
+                android:textSize="12sp" />
+
+            <com.google.android.material.chip.ChipGroup
+                android:id="@+id/chips_virtio_mmio"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="8dp" />
+        </LinearLayout>
 
     </cn.classfun.droidvm.ui.widgets.container.CollapsibleContainer>
 
@@ -68,85 +110,97 @@
         android:layout_height="wrap_content"
         android:title="@string/create_vm_category_options">
 
-        <cn.classfun.droidvm.ui.widgets.row.SwitchRowWidget
-            android:id="@+id/sw_balloon"
+        <cn.classfun.droidvm.lib.ui.AdaptiveFormRows
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:icon="@drawable/ic_ballon"
-            android:text="@string/create_vm_balloon" />
+            android:layout_height="wrap_content">
+            <cn.classfun.droidvm.ui.widgets.row.SwitchRowWidget
+                android:id="@+id/sw_balloon"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:icon="@drawable/ic_ballon"
+                android:text="@string/create_vm_balloon" />
 
-        <cn.classfun.droidvm.ui.widgets.row.ChooseRowWidget
-            android:id="@+id/choose_protected_vm"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:icon="@drawable/ic_shield"
-            android:text="@string/create_vm_protected_vm" />
+            <cn.classfun.droidvm.ui.widgets.row.ChooseRowWidget
+                android:id="@+id/choose_protected_vm"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:icon="@drawable/ic_shield"
+                android:text="@string/create_vm_protected_vm" />
 
-        <cn.classfun.droidvm.ui.widgets.row.TextInputRowWidget
-            android:id="@+id/input_swiotlb"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:hint="@string/create_vm_swiotlb_hint"
-            android:icon="@drawable/ic_memory"
-            android:inputType="number"
-            app:ti_max="1GiB"
-            app:ti_min="1MiB"
-            app:ti_mode="size"
-            app:ti_precision="1MiB" />
+            <cn.classfun.droidvm.ui.widgets.row.TextInputRowWidget
+                android:id="@+id/input_swiotlb"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:hint="@string/create_vm_swiotlb_hint"
+                android:icon="@drawable/ic_memory"
+                android:inputType="number"
+                app:ti_max="1GiB"
+                app:ti_min="1MiB"
+                app:ti_mode="size"
+                app:ti_precision="1MiB" />
 
-        <cn.classfun.droidvm.ui.widgets.row.SwitchRowWidget
-            android:id="@+id/sw_sandbox"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:icon="@drawable/ic_package"
-            android:text="@string/create_vm_sandbox" />
+            <cn.classfun.droidvm.ui.widgets.row.SwitchRowWidget
+                android:id="@+id/sw_sandbox"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:icon="@drawable/ic_package"
+                android:text="@string/create_vm_sandbox" />
 
-        <cn.classfun.droidvm.ui.widgets.row.SwitchRowWidget
-            android:id="@+id/sw_hugepages"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:checked="true"
-            android:icon="@drawable/ic_memory"
-            android:text="@string/create_vm_hugepages" />
+            <cn.classfun.droidvm.ui.widgets.row.SwitchRowWidget
+                android:id="@+id/sw_hugepages"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:checked="true"
+                android:icon="@drawable/ic_memory"
+                android:text="@string/create_vm_hugepages" />
 
-        <cn.classfun.droidvm.ui.widgets.row.ChooseRowWidget
-            android:id="@+id/choose_prepare_lend_mthp"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:icon="@drawable/ic_preallocate"
-            android:text="@string/create_vm_prepare_lend_mthp" />
+            <cn.classfun.droidvm.ui.widgets.row.SwitchRowWidget
+                android:id="@+id/sw_pci_msi"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:checked="true"
+                android:icon="@drawable/ic_large_chip"
+                android:text="@string/create_vm_pci_msi" />
 
-        <cn.classfun.droidvm.ui.widgets.row.SwitchRowWidget
-            android:id="@+id/sw_pmu"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:checked="true"
-            android:icon="@drawable/ic_speedometer"
-            android:text="@string/create_vm_pmu" />
+            <cn.classfun.droidvm.ui.widgets.row.ChooseRowWidget
+                android:id="@+id/choose_prepare_lend_mthp"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:icon="@drawable/ic_preallocate"
+                android:text="@string/create_vm_prepare_lend_mthp" />
 
-        <cn.classfun.droidvm.ui.widgets.row.SwitchRowWidget
-            android:id="@+id/sw_rng"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:checked="true"
-            android:icon="@drawable/ic_counter"
-            android:text="@string/create_vm_rng" />
+            <cn.classfun.droidvm.ui.widgets.row.SwitchRowWidget
+                android:id="@+id/sw_pmu"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:checked="true"
+                android:icon="@drawable/ic_speedometer"
+                android:text="@string/create_vm_pmu" />
 
-        <cn.classfun.droidvm.ui.widgets.row.SwitchRowWidget
-            android:id="@+id/sw_smt"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:checked="true"
-            android:icon="@drawable/ic_card_multiple"
-            android:text="@string/create_vm_smt" />
+            <cn.classfun.droidvm.ui.widgets.row.SwitchRowWidget
+                android:id="@+id/sw_rng"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:checked="true"
+                android:icon="@drawable/ic_counter"
+                android:text="@string/create_vm_rng" />
 
-        <cn.classfun.droidvm.ui.widgets.row.SwitchRowWidget
-            android:id="@+id/sw_debug"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:checked="true"
-            android:icon="@drawable/ic_bug"
-            android:text="@string/create_vm_debug" />
+            <cn.classfun.droidvm.ui.widgets.row.SwitchRowWidget
+                android:id="@+id/sw_smt"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:checked="true"
+                android:icon="@drawable/ic_card_multiple"
+                android:text="@string/create_vm_smt" />
+
+            <cn.classfun.droidvm.ui.widgets.row.SwitchRowWidget
+                android:id="@+id/sw_debug"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:checked="true"
+                android:icon="@drawable/ic_bug"
+                android:text="@string/create_vm_debug" />
+        </cn.classfun.droidvm.lib.ui.AdaptiveFormRows>
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -208,45 +262,49 @@
         android:layout_height="wrap_content"
         android:title="@string/create_vm_category_extra_options">
 
-        <com.google.android.material.textfield.TextInputLayout
-            android:id="@+id/til_extra_options"
-            style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+        <cn.classfun.droidvm.lib.ui.AdaptiveFormRows
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:hint="@string/create_vm_extra_option_hint">
-
-            <com.google.android.material.textfield.TextInputEditText
-                android:id="@+id/et_extra_options"
+            android:layout_height="wrap_content">
+            <com.google.android.material.textfield.TextInputLayout
+                android:id="@+id/til_extra_options"
+                style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:gravity="top"
-                android:inputType="text|textMultiLine"
-                android:minLines="3"
-                android:textSize="14sp"
-                android:layout_marginStart="24dp"
-                android:layout_marginEnd="24dp" />
+                android:hint="@string/create_vm_extra_option_hint">
 
-        </com.google.android.material.textfield.TextInputLayout>
+                <com.google.android.material.textfield.TextInputEditText
+                    android:id="@+id/et_extra_options"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="top"
+                    android:inputType="text|textMultiLine"
+                    android:minLines="3"
+                    android:textSize="14sp"
+                    android:layout_marginStart="24dp"
+                    android:layout_marginEnd="24dp" />
 
-        <com.google.android.material.textfield.TextInputLayout
-            android:id="@+id/til_environment_variables"
-            style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:hint="@string/create_vm_environment_variables_hint">
+            </com.google.android.material.textfield.TextInputLayout>
 
-            <com.google.android.material.textfield.TextInputEditText
-                android:id="@+id/et_environment_variables"
+            <com.google.android.material.textfield.TextInputLayout
+                android:id="@+id/til_environment_variables"
+                style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:gravity="top"
-                android:inputType="text|textMultiLine"
-                android:minLines="3"
-                android:textSize="14sp"
-                android:layout_marginStart="24dp"
-                android:layout_marginEnd="24dp" />
+                android:hint="@string/create_vm_environment_variables_hint">
 
-        </com.google.android.material.textfield.TextInputLayout>
+                <com.google.android.material.textfield.TextInputEditText
+                    android:id="@+id/et_environment_variables"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="top"
+                    android:inputType="text|textMultiLine"
+                    android:minLines="3"
+                    android:textSize="14sp"
+                    android:layout_marginStart="24dp"
+                    android:layout_marginEnd="24dp" />
+
+            </com.google.android.material.textfield.TextInputLayout>
+        </cn.classfun.droidvm.lib.ui.AdaptiveFormRows>
 
     </cn.classfun.droidvm.ui.widgets.container.CollapsibleContainer>
 

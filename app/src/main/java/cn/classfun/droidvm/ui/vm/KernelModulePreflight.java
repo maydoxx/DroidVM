@@ -15,8 +15,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 
 import cn.classfun.droidvm.R;
+import cn.classfun.droidvm.lib.run.ExecutionMode;
 import cn.classfun.droidvm.lib.store.base.DataItem;
 import cn.classfun.droidvm.lib.store.vm.ProtectedVM;
+import cn.classfun.droidvm.lib.store.vm.VMBackend;
 import cn.classfun.droidvm.lib.store.vm.VMScreenConfig;
 import cn.classfun.droidvm.ui.main.settings.KernelModuleManager;
 
@@ -70,11 +72,25 @@ public final class KernelModulePreflight {
         public final String display;
         @StringRes
         public final int reason;
+        /** Without it the start does not degrade but fails outright. */
+        public final boolean blocksStart;
 
-        Missing(@NonNull String display, @StringRes int reason) {
+        Missing(@NonNull String display, @StringRes int reason, boolean blocksStart) {
             this.display = display;
             this.reason = reason;
+            this.blocksStart = blocksStart;
         }
+    }
+
+    /**
+     * Whether a VM that wants this module cannot start at all without it, rather than starting
+     * without the feature. Pseudo-unprotected RAM is mapped through {@code /dev/gunyah_share}
+     * while the VM is being set up; with the module missing crosvm stops there ("failed to
+     * initialize virtual machine: No such file or directory"), so "start anyway" is not an
+     * answer that can work.
+     */
+    static boolean blocksStart(@NonNull String prefix) {
+        return GUNYAH_HOST_SHARE.equals(prefix);
     }
 
     /**
@@ -100,6 +116,8 @@ public final class KernelModulePreflight {
     /** The wanted modules that apply to this device and are not loaded, in the order above. */
     @NonNull
     public static List<Missing> check(@NonNull Context ctx, @NonNull DataItem item) {
+        if (ExecutionMode.isAdbMode()) return List.of();
+        if (optEnum(item, "backend", VMBackend.DEFAULT) == VMBackend.AVF) return List.of();
         var wanted = wantedBy(item);
         if (!ProtectedVM.supportsPseudoUnprotected(item)) wanted.remove(GUNYAH_HOST_SHARE);
         if (wanted.isEmpty()) return List.of();
@@ -118,7 +136,7 @@ public final class KernelModulePreflight {
                 }
             }
             if (shipped != null && !loaded)
-                missing.add(new Missing(shipped.display, want.getValue()));
+                missing.add(new Missing(shipped.display, want.getValue(), blocksStart(want.getKey())));
         }
         return missing;
     }

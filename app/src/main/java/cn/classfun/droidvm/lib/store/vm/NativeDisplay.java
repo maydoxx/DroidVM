@@ -3,9 +3,11 @@
 // Additional permissions apply; see ADDITIONAL-PERMISSIONS in the repository root.
 package cn.classfun.droidvm.lib.store.vm;
 
-import static cn.classfun.droidvm.lib.Constants.DATA_DIR;
+import static cn.classfun.droidvm.lib.Constants.getDataDir;
 import static cn.classfun.droidvm.lib.utils.StringUtils.fmt;
 import static cn.classfun.droidvm.lib.utils.StringUtils.pathJoin;
+
+import android.util.DisplayMetrics;
 
 import androidx.annotation.NonNull;
 
@@ -63,7 +65,34 @@ public final class NativeDisplay {
     public static final int KEYBOARD = 1;
     public static final int MOUSE = 2;
     public static final int TABLET = 3;
-    public static final int CHANNEL_COUNT = 4;
+    /**
+     * The VM's motion sensors (crosvm {@code --input motion}). Not an input mode the console
+     * switches to: what a console writes here overrides the phone's own sensors, which crosvm reads
+     * itself whenever nobody does (see {@link MotionSensors}). VM-wide, and bound only when the VM
+     * has the device.
+     */
+    public static final int SENSOR = 4;
+    /**
+     * A screen's pen (crosvm {@code --input stylus}): the phone's stylus as a pen digitizer, with
+     * its pressure, hover distance, tilt and barrel buttons. Not an input mode either: a stylus on
+     * the console always goes here, whatever the fingers drive. Per screen, as the tablet: its
+     * coordinates belong to one output.
+     */
+    public static final int PEN = 5;
+    /**
+     * The VM's trackpad (crosvm {@code --input trackpad[contacts=...]}): the console's fingers as a
+     * multi-finger trackpad, for {@code InputMode.TRACKPAD}. The VM's rather than a screen's, as the
+     * relative mouse is: a trackpad's positions are on its own surface, not on any output.
+     */
+    public static final int TRACKPAD = 6;
+    /**
+     * The VM's vibrator (crosvm {@code --input vibrator}): nothing is written to it; what the guest
+     * sends back on it, the rumble it wants, is the daemon's to play on the phone's motor
+     * ({@code daemon/input/host_vibrator}). The VM's, one per VM, bound only when the VM has the
+     * device.
+     */
+    public static final int VIBRATOR = 7;
+    public static final int CHANNEL_COUNT = 8;
 
     /**
      * Broadcast the daemon (running as root) sends to hand its INativeDisplayRootService binder to
@@ -83,7 +112,7 @@ public final class NativeDisplay {
     // crosvm device kinds they pair with are "mouse" (relative) and "absolute-mouse". Short
     // because the whole path has to fit sun_path (see the class note); still self-describing,
     // because the next person reading `ls run/` deserves to know which inode is the touchscreen.
-    private static final String[] CHANNEL_TAGS = {"mt", "kbd", "ms", "tab"};
+    private static final String[] CHANNEL_TAGS = {"mt", "kbd", "ms", "tab", "sen", "pen", "tp", "vib"};
 
     /**
      * Socket filename tag per screen, positionally paired with {@link VMScreenConfig#IDS}. A
@@ -98,7 +127,10 @@ public final class NativeDisplay {
             throw new IllegalStateException("every screen id needs an input-socket tag");
     }
 
-    private static final String RUN_PATH = pathJoin(DATA_DIR, "run");
+    @NonNull
+    private static String runPath() {
+        return pathJoin(getDataDir(), "run");
+    }
 
     /** Prefix every name built here starts with; {@link #vmIdFromServiceName} reads it back. */
     private static final String NAME_PREFIX = "droidvm_disp_";
@@ -185,7 +217,7 @@ public final class NativeDisplay {
      * every channel, so a channel moving across this line needs no change on that side.</p>
      */
     public static boolean isPerScreen(int channel) {
-        return channel == MULTITOUCH || channel == TABLET || channel == KEYBOARD;
+        return channel == MULTITOUCH || channel == TABLET || channel == KEYBOARD || channel == PEN;
     }
 
     /**
@@ -219,7 +251,7 @@ public final class NativeDisplay {
     public static String inputSocketPath(@NonNull String vmId, @NonNull String screenId,
                                          int channel) {
         var screen = isPerScreen(channel) ? fmt("_%s", screenTag(screenId)) : "";
-        return pathJoin(RUN_PATH, fmt("%s%s%s_%s.sock",
+        return pathJoin(runPath(), fmt("%s%s%s_%s.sock",
             SOCKET_PREFIX, sanitize(vmId), screen, CHANNEL_TAGS[channel]));
     }
 
@@ -314,6 +346,46 @@ public final class NativeDisplay {
     @NonNull
     public static String keyboardDeviceName(@NonNull String screenId) {
         return fmt("DroidVM Keyboard (%s)", screenId);
+    }
+
+    /**
+     * The evdev name [screenId]'s pen carries, for the same reason the tablet's is fixed: a pen's
+     * coordinates belong to one output, and the name is how a guest is told which.
+     */
+    @NonNull
+    public static String penDeviceName(@NonNull String screenId) {
+        return fmt("DroidVM Pen (%s)", screenId);
+    }
+
+    /** The evdev name of the VM's motion sensors; one per VM, so nothing to tell apart. */
+    public static final String MOTION_DEVICE_NAME = "DroidVM Motion Sensors";
+
+    /** The evdev name of the VM's vibrator; one per VM. MUST match the daemon's. */
+    public static final String VIBRATOR_DEVICE_NAME = "DroidVM Vibrator";
+
+    /** The evdev name of the VM's trackpad; one per VM. */
+    public static final String TRACKPAD_DEVICE_NAME = "DroidVM Trackpad";
+
+    /**
+     * The trackpad's fingers and units. MUST equal what the daemon passes as {@code contacts=} and
+     * {@code res=}: five fingers, as many as evdev counts (BTN_TOOL_QUINTTAP) and a Windows Precision
+     * Touchpad reports, and twenty units per millimetre (508 DPI, above the 300 a Precision Touchpad
+     * must have).
+     */
+    public static final int TRACKPAD_CONTACTS = 5;
+    public static final int TRACKPAD_UNITS_PER_MM = 20;
+
+    /**
+     * The trackpad's side in its units: a square as wide as the phone's screen is long, so the
+     * console's surface fits it whichever way the phone is turned. From the screen's real size in
+     * pixels and its physical density; the daemon sizes the device with this and the console clamps
+     * to it, so both must be handed the same display's real metrics.
+     */
+    public static int trackpadSideUnits(@NonNull DisplayMetrics real) {
+        float xdpi = real.xdpi > 0 ? real.xdpi : 160f;
+        float ydpi = real.ydpi > 0 ? real.ydpi : 160f;
+        float mm = Math.max(real.widthPixels / xdpi, real.heightPixels / ydpi) * 25.4f;
+        return (int) Math.ceil(mm) * TRACKPAD_UNITS_PER_MM;
     }
 
     /** Keep socket/service names to a filesystem- and binder-safe charset. */

@@ -3,6 +3,7 @@
 // Additional permissions apply; see ADDITIONAL-PERMISSIONS in the repository root.
 package cn.classfun.droidvm.ui.vm.console;
 
+import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Handler;
@@ -15,12 +16,16 @@ import java.util.UUID;
 
 import cn.classfun.droidvm.lib.daemon.DaemonConnection;
 import cn.classfun.droidvm.lib.store.base.DataItem;
+import cn.classfun.droidvm.lib.store.enums.Enums;
 import cn.classfun.droidvm.lib.store.vm.DisplayExporter;
+import cn.classfun.droidvm.lib.store.vm.MotionSensors;
+import cn.classfun.droidvm.lib.store.vm.VMBackend;
 import cn.classfun.droidvm.lib.store.vm.VMConfig;
 import cn.classfun.droidvm.lib.store.vm.VMScreenConfig;
 import cn.classfun.droidvm.ui.vm.display.nativedisplay.display.VMNativeDisplayActivity;
 import cn.classfun.droidvm.ui.vm.display.vnc.base.BaseVncActivity;
 import cn.classfun.droidvm.ui.vm.display.vnc.display.VMVncDisplayActivity;
+import cn.classfun.droidvm.ui.vm.display.webrtc.WebrtcShareDialog;
 
 /**
  * Shared "open the VM's default view" routing, so the VM-info screen (a console
@@ -43,11 +48,17 @@ public final class VMConsoleRouter {
      */
     public static void openDefault(@NonNull Context ctx, @NonNull UUID vmId,
                                    @NonNull VMConfig config, boolean running) {
+        if (Enums.optEnum(config.item, "backend", VMBackend.DEFAULT) == VMBackend.AVF) {
+            openConsole(ctx, vmId, config, "uart", !running);
+            return;
+        }
         var bound = VMScreenConfig.boundOf(config.item);
         if (!bound.isEmpty()) {
             var screen = bound.get(0);
             if (screen.getExporter() == DisplayExporter.NATIVE)
                 openNative(ctx, vmId, config, screen.id);
+            else if (screen.getExporter() == DisplayExporter.WEBRTC)
+                openWebrtc(ctx, vmId, config, screen.id);
             else
                 openVnc(ctx, vmId, config, screen.id);
             return;
@@ -107,6 +118,9 @@ public final class VMConsoleRouter {
         intent.putExtra(VMNativeDisplayActivity.EXTRA_VM_NAME, config.getName());
         intent.putExtra(VMNativeDisplayActivity.EXTRA_SCREEN, screenId);
         intent.putExtra(VMNativeDisplayActivity.EXTRA_INPUT_ENABLED, inputEnabled(item, screenId));
+        intent.putExtra(VMNativeDisplayActivity.EXTRA_MOTION_CORRECT, MotionSensors.corrected(item));
+        intent.putExtra(VMNativeDisplayActivity.EXTRA_MOTION_MAGNETOMETER,
+            MotionSensors.magnetometer(item));
         // The screen's own size, not the VM's: the two screens have different geometry now, and
         // the console is showing exactly one of them.
         var screen = VMScreenConfig.find(item, screenId);
@@ -114,6 +128,8 @@ public final class VMConsoleRouter {
             screen != null ? screen.getWidth() : VMScreenConfig.DEFAULT_WIDTH);
         intent.putExtra(VMNativeDisplayActivity.EXTRA_HEIGHT,
             screen != null ? screen.getHeight() : VMScreenConfig.DEFAULT_HEIGHT);
+        intent.putExtra(VMNativeDisplayActivity.EXTRA_REFRESH_RATE,
+            screen != null ? screen.getRefreshRate() : VMScreenConfig.DEFAULT_REFRESH_RATE);
         ctx.startActivity(intent);
     }
 
@@ -138,6 +154,14 @@ public final class VMConsoleRouter {
         intent.putExtra(BaseVncActivity.EXTRA_SCREEN, screenId);
         intent.putExtra(BaseVncActivity.EXTRA_INPUT_ENABLED, inputEnabled(config.item, screenId));
         ctx.startActivity(intent);
+    }
+    /**
+     * Shares the link to [screenId]'s WebRTC viewer page. There is no in-app viewer: WebRTC is
+     * for other devices, and this phone has the native display for itself.
+     */
+    public static void openWebrtc(@NonNull Context ctx, @NonNull UUID vmId,
+                                  @NonNull VMConfig config, @NonNull String screenId) {
+        if (ctx instanceof Activity) WebrtcShareDialog.show((Activity) ctx, vmId.toString(), screenId);
     }
     // openVncExt retired: projecting to an external display is now an action inside the VNC
     // console's own menu (VMVncDisplayActivity#projectToExternalDisplay), not a chooser entry.

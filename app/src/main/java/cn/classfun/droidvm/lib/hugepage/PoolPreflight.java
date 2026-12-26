@@ -5,7 +5,6 @@ package cn.classfun.droidvm.lib.hugepage;
 
 import static cn.classfun.droidvm.lib.utils.FileUtils.shellCheckExists;
 import static cn.classfun.droidvm.lib.utils.FileUtils.shellReadFile;
-import static cn.classfun.droidvm.lib.utils.RunUtils.run;
 import static cn.classfun.droidvm.lib.utils.StringUtils.fmt;
 import static cn.classfun.droidvm.lib.utils.StringUtils.pathJoin;
 import static cn.classfun.droidvm.lib.store.enums.Enums.optEnum;
@@ -15,11 +14,14 @@ import android.util.Log;
 import androidx.annotation.NonNull;
 
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 import cn.classfun.droidvm.lib.store.base.DataItem;
+import cn.classfun.droidvm.lib.daemon.HugePageOperationClient;
 import cn.classfun.droidvm.lib.store.vm.GuestPoolSizing;
 import cn.classfun.droidvm.lib.store.vm.VMBackend;
 import cn.classfun.droidvm.lib.store.vm.VMHypervisor;
+import cn.classfun.droidvm.lib.store.vm.VpuConfig;
 
 /**
  * Is the huge-page reserve able to back this VM <em>right now</em>?
@@ -34,7 +36,8 @@ import cn.classfun.droidvm.lib.store.vm.VMHypervisor;
  *
  * <p>The pool refills within a couple of seconds of a VM exiting, so the common way to hit this
  * is simply starting the next VM too soon. That makes the fix cheap: look before starting, and
- * either wait (background starts) or say so (foreground starts).
+ * wait after sizing the target. Foreground starts on older, non-resizable modules also
+ * offer a warning before committing the start.
  *
  * <p>Asked only of the VMs it is about. A VM on any other hypervisor is not served from the reserve
  * and cannot be delayed by it, so {@link #appliesTo} answers no before anything is read and every
@@ -50,22 +53,12 @@ public final class PoolPreflight {
     public static final long PAGE_MB = 2;
 
     /**
-     * The waiting policy for a start nobody is watching -- auto-start at daemon boot, and the
-     * relaunch that follows a guest reboot. Ten looks a second apart, asking the module to fetch
-     * more half way through, and start anyway at the end. See {@link #waitForPool}.
+     * CMA reclamation can take minutes. Allow five minutes of one-second polls after sizing
+     * the reservation, with one acquire request early in the wait. A timeout fails the start.
      */
-    public static final int BACKGROUND_ATTEMPTS = 10;
-    public static final long BACKGROUND_INTERVAL_MS = 1000;
-    public static final int BACKGROUND_ACQUIRE_AT = 5;
-
-    /**
-     * The same policy, with more room, for the relaunch after a guest reboot. That start races
-     * the reserve taking back the memory the same VM has only just released, and measured on
-     * device that takes about ten seconds (drm2kgsl: enough again at ~9 s, full at ~16 s; venus:
-     * enough at ~9 s, full at ~13 s) -- too close to the ten of a plain background start to leave
-     * it there. Twice the measured worst case, and still bounded.
-     */
-    public static final int RELAUNCH_ATTEMPTS = 20;
+    private static final int WAIT_ATTEMPTS = 300;
+    private static final long WAIT_INTERVAL_MS = 1000;
+    private static final int ACQUIRE_AT = 5;
 
     private PoolPreflight() {
     }
@@ -133,6 +126,24 @@ public final class PoolPreflight {
         return VMHypervisor.resolveConfigured(backend, configured) == VMHypervisor.GUNYAH;
     }
 
+    /** The daemon can size this pool at start; older modules retain the GUI preflight. */
+    public static boolean canResize(@NonNull DataItem item) {
+        if (!appliesTo(item)) return false;
+        try {
+            return shellCheckExists(pathJoin(SYSFS_PARAMS, "pool_want"));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** Live non-CMA target only. Never persist it or write the CMA reservoir knobs. */
+    public static boolean setReservedPages(long pages) {
+        var result = HugePageOperationClient.getInstance().execute(
+            HugePageOperationClient.operation("targets", "poolPages", pages,
+                "cmaPages", null, "persist", false));
+        return result.succeeded && result.applied;
+    }
+
     /** Reads the reserve and sizes this VM against it. Never throws. */
     @NonNull
     public static Status check(@NonNull DataItem item) {
@@ -145,15 +156,39 @@ public final class PoolPreflight {
     }
 
     /**
+     * Dynamic boot headroom (64 MiB = 32 x 2 MiB hugepages) budgeted for the Gunyah-shared
+     * PCI BAR4 linear boot framebuffer allocated outside {@code --mem} by {@code crosvm}
+     * when a virtio-gpu device is enabled without {@code simplefb}.
+     */
+    public static final long BOOT_SHARED_HEADROOM_MB = 64;
+
+    /**
+     * Whether {@code crosvm} will allocate the 64 MiB Gunyah-shared PCI BAR4 boot framebuffer
+     * outside {@code --mem}: crosvm backend with a virtio-gpu device and no {@code simplefb}
+     * (never for headless VMs, {@code simplefb}, or QEMU-on-Gunyah). Matches the daemon's
+     * {@code boot_guest_prealloc_mb()}.
+     */
+    public static boolean allocatesPciBootFb(@NonNull DataItem item) {
+        if (optEnum(item, "backend", VMBackend.DEFAULT) != VMBackend.CROSVM) return false;
+        if (!cn.classfun.droidvm.lib.store.vm.VMScreenConfig.hasGpuDevice(item)) return false;
+        var simplefb = cn.classfun.droidvm.lib.store.vm.VMScreenConfig.find(
+            item, cn.classfun.droidvm.lib.store.vm.VMScreenConfig.ID_SIMPLEFB);
+        return simplefb == null || !simplefb.isEnabled();
+    }
+
+    /**
      * The 2 MB pages this VM's <em>boot-time</em> regions will take out of the reserve.
      *
-     * <p>The memory size plus the guest pool, and nothing else. Everything else the backend passes
-     * is already inside {@code --mem}: crosvm carves the swiotlb and the framebuffer out of it, and
-     * as of the per-pool {@code consume_system_mem} tag so are the three renderer host pools --
-     * whichever of them a route uses, the VM still costs what its memory field says. Only the guest
-     * pool is added on top, because it is video memory the user asked for beside the RAM rather
-     * than out of it - and only when the backend will actually pass one, which
-     * {@link GuestPoolSizing} decides for both sides.
+     * <p>The memory size plus the guest-owned pools (and {@link #BOOT_SHARED_HEADROOM_MB} when
+     * {@link #allocatesPciBootFb} holds), and nothing else. Everything else the backend passes is
+     * already inside {@code --mem}: crosvm carves the swiotlb and the simplefb framebuffer out of
+     * it, and as of the per-pool {@code consume_system_mem} tag so are the three renderer host
+     * pools and the virtio-media host pool -- whichever of them a route uses, the VM still costs
+     * what its memory field says. Only the guest pools and the PCI BAR4 boot framebuffer are added
+     * on top, because they are memory allocated beside the RAM rather than out of it - and only
+     * when the backend will actually pass them, which {@link #allocatesPciBootFb},
+     * {@link GuestPoolSizing}, and {@link VpuConfig} decide for both sides (the daemon's
+     * {@code boot_guest_prealloc_mb} is the same sum).
      *
      * <p>Growth grants (the runtime SHARE path) are deliberately not counted -- they happen later,
      * one blob at a time, and a VM that cannot grow still boots. That is also why the guest pool
@@ -161,47 +196,44 @@ public final class PoolPreflight {
      */
     public static long neededPages(@NonNull DataItem item) {
         long mb = Math.max(item.optLong("memory_mb", 512), 64);
+        if (allocatesPciBootFb(item)) mb += BOOT_SHARED_HEADROOM_MB;
         // Exactly what the backend will pre-allocate: nothing for a host-visible-RAM VM, and
         // for gfxstream only with udmabuf. One rule, shared with the command builder.
         mb += GuestPoolSizing.bootGuestPreallocMb(item);
+        // media_guest, the pool the guest's virtio-media driver allocates from. Its host
+        // counterpart (media_host) is not added: it is consume_system_mem on the crosvm side, so
+        // it is already inside --mem.
+        mb += VpuConfig.bootMediaGuestMb(item);
         return (mb + PAGE_MB - 1) / PAGE_MB;
     }
 
     /**
-     * Waits for the reserve to cover this VM, for background starts (auto-start, and the daemon
-     * re-launching VMs after a reboot) where there is nobody to ask.
-     *
-     * <p>One second between looks, because a normal refill lands in about two. Half way through
-     * it asks the module to go and get more; that is worth one shot and no more, since a reserve
-     * that cannot be filled will not be filled by asking twice. If the wait runs out we start
-     * anyway: refusing to boot a VM the user asked to auto-start is worse than a boot that may
-     * be slow, and the VMM has its own guard at the point where it actually hands memory over.
-     *
-     * @return true if the pool covered the VM before the attempts ran out
+     * Waits for actual free pages before starting, including on reboot. False forbids startup.
+     * A registered reservation requires the module even if it disappears before the first poll.
+     * Cancellation and daemon shutdown are checked each second.
      */
-    /** {@link #waitForPool} with the shared background policy. */
-    public static boolean waitForPool(@NonNull DataItem item) {
-        return waitForPool(item, BACKGROUND_ATTEMPTS, BACKGROUND_INTERVAL_MS, BACKGROUND_ACQUIRE_AT);
+    public static boolean waitForPool(@NonNull DataItem item, boolean required,
+                                      @NonNull BooleanSupplier abort) {
+        if (!appliesTo(item)) return true;
+        try {
+            if (!required && !shellCheckExists(SYSFS_PARAMS)) return true;
+        } catch (Exception e) {
+            Log.w(TAG, "Could not check huge-page reserve", e);
+            return false;
+        }
+        long needed = neededPages(item);
+        // Once the module is present, a failed read or module removal is not readiness.
+        return waitForPool(() -> new Status(true, readPages("pool_avail", -1), needed),
+            WAIT_ATTEMPTS, WAIT_INTERVAL_MS, ACQUIRE_AT, abort, PoolPreflight::acquire);
     }
 
-    /** {@link #waitForPool} for a caller with nothing that would call the wait off. */
-    public static boolean waitForPool(@NonNull DataItem item, int attempts, long sleepMs,
-                                      int acquireAt) {
-        return waitForPool(item, attempts, sleepMs, acquireAt, () -> false);
-    }
-
-    /**
-     * The same wait, with [abort] read once a second so a caller can call it off.
-     *
-     * <p>Ten seconds is a long time to be inside when the daemon is going down, and the thing the
-     * wait is for -- a VM that has not started yet -- is exactly what a shutdown no longer wants
-     * started. Read between looks rather than by interrupting the thread, because an interrupt
-     * would also land on whatever the caller does after this returns.</p>
-     */
-    public static boolean waitForPool(@NonNull DataItem item, int attempts, long sleepMs,
-                                      int acquireAt, @NonNull BooleanSupplier abort) {
-        var status = check(item);
-        if (!status.applicable || status.isEnough())
+    /** Polling policy separated from sysfs I/O so delayed refill and failures can be tested. */
+    static boolean waitForPool(@NonNull Supplier<Status> readStatus, int attempts, long sleepMs,
+                               int acquireAt, @NonNull BooleanSupplier abort,
+                               @NonNull Runnable acquirePages) {
+        if (abort.getAsBoolean() || Thread.currentThread().isInterrupted()) return false;
+        var status = readStatus.get();
+        if (status.isEnough())
             return true;
         Log.i(TAG, fmt("waiting for the huge-page reserve: %s", status));
         for (int i = 1; i <= attempts; i++) {
@@ -211,7 +243,11 @@ public final class PoolPreflight {
             }
             if (i == acquireAt) {
                 Log.i(TAG, fmt("reserve still short at attempt %d; asking it to acquire", i));
-                acquire(2);
+                try { acquirePages.run(); }
+                catch (RuntimeException failure) {
+                    Log.w(TAG, "Refill result unavailable; refusing to continue startup", failure);
+                    return false;
+                }
             }
             try {
                 Thread.sleep(sleepMs);
@@ -219,32 +255,23 @@ public final class PoolPreflight {
                 Thread.currentThread().interrupt();
                 return false;
             }
-            status = check(item);
+            if (abort.getAsBoolean()) return false;
+            status = readStatus.get();
             if (status.isEnough()) {
                 Log.i(TAG, fmt("reserve recovered after %d attempt(s): %s", i, status));
                 return true;
             }
         }
-        Log.w(TAG, fmt("reserve still short after %d attempt(s): %s -- starting anyway",
+        Log.w(TAG, fmt("reserve not ready after %d attempt(s): %s -- refusing to start",
             attempts, status));
         return false;
     }
 
-    /**
-     * Asks the module to grow the reserve ({@code acquire=<mode>}), falling back to the older
-     * {@code manual_refill} knob. Best-effort: the caller carries on either way.
-     */
-    public static boolean acquire(int mode) {
-        if (writeKnob("acquire", Integer.toString(mode)))
-            return true;
-        return writeKnob("manual_refill", "1");
-    }
-
-    private static boolean writeKnob(@NonNull String knob, @NonNull String value) {
-        var path = pathJoin(SYSFS_PARAMS, knob);
-        if (!shellCheckExists(path))
-            return false;
-        return run("echo %s > %s", value, path).isSuccess();
+    /** Ask the coordinated owner once; no shell fallback after a failed or unknown result. */
+    private static void acquire() {
+        var result = HugePageOperationClient.getInstance().execute(
+            HugePageOperationClient.operation("acquire", "mode", 2));
+        if (!result.succeeded) throw new IllegalStateException(result.error);
     }
 
     private static long readPages(@NonNull String knob, long fallback) {

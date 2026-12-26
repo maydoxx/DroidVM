@@ -3,12 +3,10 @@
 // Additional permissions apply; see ADDITIONAL-PERMISSIONS in the repository root.
 package cn.classfun.droidvm.lib.daemon;
 
-import static android.content.Context.MODE_PRIVATE;
 import static android.widget.Toast.LENGTH_LONG;
 import static android.widget.Toast.LENGTH_SHORT;
 import static cn.classfun.droidvm.lib.utils.FileUtils.calcHashForFile;
 import static cn.classfun.droidvm.lib.utils.StringUtils.fmt;
-import static cn.classfun.droidvm.lib.utils.ThreadUtils.runOnPool;
 
 import android.app.Activity;
 import android.app.Application;
@@ -221,22 +219,10 @@ public final class VMEventHandler implements
     }
 
     public static void sendAppConfig(Activity act) {
-        var req = new JSONObject();
-        try {
-            var pref = act.getSharedPreferences("droidvm_prefs", MODE_PRIVATE);
-            req.put("command", "set_app_config");
-            req.put("config", new JSONObject(pref.getAll()));
-        } catch (Exception e) {
-            Log.w(TAG, "Failed to prepare app config", e);
-        }
+        HostPreferencesClient.initialize(act);
         ThreadUtils.runOnPool(() -> {
             try {
-                var conn = DaemonConnection.getInstance();
-                var resp = conn.request(req);
-                if (!resp.optBoolean("success", false)) {
-                    var msg = resp.optString("message", "unknown error");
-                    Log.w(TAG, fmt("set_app_config failed: %s", msg));
-                }
+                HostPreferencesClient.getInstance().synchronizeAppConfig();
             } catch (Exception e) {
                 Log.w(TAG, "Failed to send app config to daemon", e);
             }
@@ -251,12 +237,14 @@ public final class VMEventHandler implements
                 return true;
             }
             var localHash = calcHashForFile(appContext.getPackageCodePath(), "SHA-256");
-            if (daemonHash.equals(localHash)) {
-                Log.i(TAG, "Daemon hash matches app");
-                return false;
+            if (!daemonHash.equals(localHash)) {
+                Log.w(TAG, fmt("Daemon hash mismatch: daemon=%s app=%s", daemonHash, localHash));
+                return true;
             }
-            Log.w(TAG, fmt("Daemon hash mismatch: daemon=%s app=%s", daemonHash, localHash));
-            return true;
+            // daemon_hash describes the APK passed with --apk, not the binary that is running.
+            if (DaemonHelper.isRunningDaemonBinaryStale(appContext)) return true;
+            Log.i(TAG, "Daemon hash matches app");
+            return false;
         } catch (Exception e) {
             Log.e(TAG, "Failed to check daemon version", e);
             return false;
@@ -293,11 +281,8 @@ public final class VMEventHandler implements
         DialogInterface.OnClickListener onIgnore = (dialog, which) -> dialog.dismiss();
         DialogInterface.OnClickListener onRestart = (dialog, which) -> {
             dialog.dismiss();
-            runOnPool(() -> {
-                var ui = UIContext.fromActivity(activity);
-                var helper = new DaemonHelper(ui);
-                helper.restartDaemon();
-            });
+            // Shows the outcome: the error toast when no daemon serves after the restart.
+            new DaemonHelper(UIContext.fromActivity(activity)).asyncRestartDaemon();
         };
         new MaterialAlertDialogBuilder(activity)
             .setTitle(R.string.daemon_outdated_title)

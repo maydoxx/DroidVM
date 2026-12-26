@@ -36,7 +36,6 @@ import androidx.core.widget.NestedScrollView;
 import com.google.android.material.appbar.CollapsingToolbarLayout;
 import com.google.android.material.appbar.MaterialToolbar;
 import com.google.android.material.button.MaterialButton;
-import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.tabs.TabLayout;
 
 import org.json.JSONArray;
@@ -51,6 +50,7 @@ import java.util.Locale;
 import java.util.UUID;
 
 import cn.classfun.droidvm.R;
+import cn.classfun.droidvm.lib.ui.SectionRail;
 import cn.classfun.droidvm.lib.daemon.DaemonConnection;
 import cn.classfun.droidvm.lib.store.network.BridgeType;
 import cn.classfun.droidvm.lib.store.network.Ipv6Source;
@@ -58,6 +58,7 @@ import cn.classfun.droidvm.lib.store.network.NetworkConfig;
 import cn.classfun.droidvm.lib.store.network.NetworkState;
 import cn.classfun.droidvm.lib.store.network.NetworkStore;
 import cn.classfun.droidvm.lib.store.network.UplinkMode;
+import cn.classfun.droidvm.lib.ui.ReadableScrollView;
 import cn.classfun.droidvm.lib.ui.SwipeableTabActivity;
 import cn.classfun.droidvm.lib.ui.UIContext;
 import cn.classfun.droidvm.ui.network.NetworkActions;
@@ -189,7 +190,9 @@ public final class NetworkInfoActivity extends SwipeableTabActivity {
         tabScrollViews = new NestedScrollView[count];
         tabContainers = new LinearLayout[count];
         for (int i = 0; i < count; i++) {
-            var sv = new NestedScrollView(this);
+            var sv = new ReadableScrollView(this);
+            if (i == TAB_BASIC)
+                sv.setMaxContentWidth(getResources().getDimensionPixelSize(R.dimen.wide_form_width));
             sv.setLayoutParams(new FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT));
             var ll = new LinearLayout(this);
             ll.setOrientation(VERTICAL);
@@ -221,6 +224,7 @@ public final class NetworkInfoActivity extends SwipeableTabActivity {
         });
 
         refreshTabContents();
+        this.<SectionRail>findViewById(R.id.section_rail).bind(tabLayout);
     }
 
     @NonNull
@@ -391,20 +395,11 @@ public final class NetworkInfoActivity extends SwipeableTabActivity {
     }
 
     private void doDelete() {
-        new MaterialAlertDialogBuilder(this)
-            .setTitle(config.getName())
-            .setMessage(R.string.network_delete_confirm)
-            .setPositiveButton(R.string.network_delete, (d, w) -> performDelete())
-            .setNegativeButton(android.R.string.cancel, null)
-            .show();
-    }
-
-    private void performDelete() {
-        NetworkActions.deleteNetwork(this, mainHandler, networkId, store, success -> {
+        NetworkActions.confirmDeleteNetwork(config, mainHandler, UIContext.fromActivity(this), store, success -> {
             if (success) {
                 Toast.makeText(this, R.string.network_delete, LENGTH_SHORT).show();
                 finish();
-            }
+            } else syncState();
         });
     }
 
@@ -473,10 +468,11 @@ public final class NetworkInfoActivity extends SwipeableTabActivity {
         }
     }
 
-    private void bindBasic(@NonNull LinearLayout container) {
+    private void bindBasic(@NonNull LinearLayout tab) {
         if (config == null) return;
         var header = LayoutInflater.from(this)
-            .inflate(R.layout.partial_network_info_header, container, false);
+            .inflate(R.layout.partial_network_info_basic, tab, false);
+        LinearLayout container = header.findViewById(R.id.network_properties);
         tvState = header.findViewById(R.id.tv_state);
         tvStateDetail = header.findViewById(R.id.tv_state_detail);
         btnStartStop = header.findViewById(R.id.btn_start_stop);
@@ -485,7 +481,7 @@ public final class NetworkInfoActivity extends SwipeableTabActivity {
         btnStartStop.setOnClickListener(v -> onStartStopClicked());
         btnEdit.setOnClickListener(v -> openEdit());
         btnDelete.setOnClickListener(v -> doDelete());
-        container.addView(header);
+        tab.addView(header);
         updateStateUI();
         addInfoRow(container, R.drawable.ic_switch, getString(R.string.network_info_bridge),
             config.item.optString("bridge_name", ""));

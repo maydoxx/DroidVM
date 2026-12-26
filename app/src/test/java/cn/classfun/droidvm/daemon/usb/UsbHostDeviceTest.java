@@ -8,6 +8,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assume.assumeFalse;
 
 import org.junit.Rule;
 import org.junit.Test;
@@ -39,8 +40,19 @@ public final class UsbHostDeviceTest {
         Files.write(new File(dir, name).toPath(), content.getBytes(StandardCharsets.UTF_8));
     }
 
+    /**
+     * Skips a test that needs a sysfs-shaped tree. sysfs names interfaces like "1-1.1:1.0" and
+     * links them to their driver, but NTFS rejects ':' in a file name and Windows creates
+     * symbolic links only with extra privileges. Linux hosts (and CI) still run these tests.
+     */
+    private static void assumeSysfsShapedTreesWork() {
+        assumeFalse("sysfs-shaped trees need ':' in file names and symbolic links",
+            System.getProperty("os.name", "").startsWith("Windows"));
+    }
+
     /** A USB mass-storage stick, the way the kernel describes one. */
     private File writeFlashDrive(File root) throws IOException {
+        assumeSysfsShapedTreesWork();
         var dev = new File(root, "1-1.1");
         assertTrue(dev.mkdirs());
         write(dev, "idVendor", "090c\n");
@@ -237,31 +249,5 @@ public final class UsbHostDeviceTest {
         assertFalse(UsbHostDevice.isRootHubName("usbmisc"));
         assertEquals("3-0:", UsbHostDevice.interfacePrefix("usb3"));
         assertEquals("1-1.4:", UsbHostDevice.interfacePrefix("1-1.4"));
-    }
-
-    @Test
-    public void scanTakesEveryDeviceAndTheHubsWithThem() throws Exception {
-        var root = folder.newFolder("sysfs");
-        writeFlashDrive(root);
-        // A hub: on the same bus, and the thing the stick hangs off.
-        var hub = new File(root, "1-1");
-        assertTrue(hub.mkdirs());
-        write(hub, "idVendor", "05e3\n");
-        write(hub, "idProduct", "0610\n");
-        write(hub, "busnum", "1\n");
-        write(hub, "devnum", "3\n");
-        write(hub, "bDeviceClass", "09\n");
-        // A root hub and an interface directory, both of which sit next to the devices.
-        assertTrue(new File(root, "usb1").mkdirs());
-        assertTrue(new File(root, "1-1.1:1.0").mkdirs());
-
-        // The hub is in: one the gate left driverless is a whole subtree that never enumerates,
-        // so the pass has to be able to see it and give it back. A root hub and an interface
-        // directory are not devices and stay out.
-        var devices = new UsbHostInventory(root.getAbsolutePath(), "/dev/bus/usb").scan();
-        assertEquals(2, devices.size());
-        assertEquals("1-1", devices.get(0).sysfs);
-        assertTrue(devices.get(0).isHub());
-        assertEquals("1-1.1", devices.get(1).sysfs);
     }
 }

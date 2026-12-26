@@ -51,7 +51,6 @@ public final class DisplayPhysicalKeyboardView extends LinearLayout {
         void onCloseKeyboard();
     }
 
-    private static final int ROW_HEIGHT_DP = 40;
     private static final float TEXT_SIZE_SP = 10f;
 
     private static final int KIND_NORMAL = 0;
@@ -219,10 +218,27 @@ public final class DisplayPhysicalKeyboardView extends LinearLayout {
         for (Key[] rowSpec : ROWS) addView(buildRow(context, rowSpec));
     }
 
+    private int rowHeightPx() {
+        return getResources().getDimensionPixelSize(R.dimen.console_key_row_height);
+    }
+
+    @Override
+    protected void onConfigurationChanged(android.content.res.Configuration config) {
+        super.onConfigurationChanged(config);
+        int height = rowHeightPx();
+        for (int i = 0; i < getChildCount(); i++) {
+            View row = getChildAt(i);
+            var params = row.getLayoutParams();
+            if (params.height != height) {
+                params.height = height;
+                row.setLayoutParams(params);
+            }
+        }
+    }
+
     @NonNull
     private LinearLayout buildRow(@NonNull Context context, @NonNull Key[] rowSpec) {
-        int rowHeight = Math.round(
-            ROW_HEIGHT_DP * context.getResources().getDisplayMetrics().density);
+        int rowHeight = rowHeightPx();
         var row = new LinearLayout(context);
         row.setOrientation(HORIZONTAL);
         row.setBackgroundColor(context.getColor(R.color.extra_keys_background));
@@ -247,7 +263,7 @@ public final class DisplayPhysicalKeyboardView extends LinearLayout {
             view = img;
         } else {
             // Same visual as the extra-keys strip; denser text since these rows fit up to 14 keys.
-            var btn = new Button(context, null, 0, R.style.ExtraKey);
+            var btn = new Button(context, null, 0, R.style.DisplayKey);
             btn.setText(key.label);
             btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, TEXT_SIZE_SP);
             if (!key.label.equals(key.shiftLabel)) shiftableKeys.put(btn, key);

@@ -10,3 +10,9 @@
 [submodule "app/src/main/assets/prebuilts"]
 	path = app/src/main/assets/prebuilts
 	url = https://github.com/Droid-VM/DroidVM-Prebuilts
+[submodule "daemon"]
+	path = daemon
+	url = https://github.com/Droid-VM/DroidVM-Daemon.git
+[submodule "webui"]
+	path = webui
+	url = https://github.com/Droid-VM/DroidVM-WebUI.git

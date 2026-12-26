@@ -24,6 +24,7 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -54,6 +55,9 @@ import cn.classfun.droidvm.ui.widgets.container.CardItemAdapter;
  * start's attachments.
  */
 public final class VMDiskEditAdapter extends CardItemAdapter<VMDiskEditViewHolder> {
+    /** Only what forces a row read-only changed: a full rebind would end the typing in it. */
+    private static final Object PAYLOAD_LOCKS = new Object();
+
     @FunctionalInterface
     public interface UefiVarsEnabledProvider {
         boolean isEnabled();
@@ -85,6 +89,14 @@ public final class VMDiskEditAdapter extends CardItemAdapter<VMDiskEditViewHolde
         reloadLocks(null);
     }
 
+    @Nullable
+    private Runnable onBranchesClosed;
+
+    /** Runs after the branch panel closed and its result was applied to the rows. */
+    public void setOnBranchesClosedListener(@Nullable Runnable listener) {
+        onBranchesClosed = listener;
+    }
+
     /** Which VM this editor belongs to (null id for one never saved), for the branch panel. */
     public void setEditingVm(@Nullable UUID id, @Nullable String name) {
         editingVmId = id;
@@ -97,7 +109,6 @@ public final class VMDiskEditAdapter extends CardItemAdapter<VMDiskEditViewHolde
     }
 
     /** @param onDone runs on the main thread once the cache reflects the disk registry. */
-    @SuppressLint("NotifyDataSetChanged")
     public void reloadLocks(@Nullable Runnable onDone) {
         runOnPool(() -> {
             var bases = new HashSet<String>();
@@ -115,7 +126,7 @@ public final class VMDiskEditAdapter extends CardItemAdapter<VMDiskEditViewHolde
                 baseOfOverlays.clear();
                 baseOfOverlays.addAll(bases);
                 try {
-                    notifyDataSetChanged();
+                    notifyItemRangeChanged(0, getItemCount(), PAYLOAD_LOCKS);
                 } catch (Exception ignored) {
                 }
                 if (onDone != null) onDone.run();
@@ -245,12 +256,11 @@ public final class VMDiskEditAdapter extends CardItemAdapter<VMDiskEditViewHolde
             userReadonly.put(disk, true);
             disk.set("bus", DiskBus.CDROM);
         }
-        boolean forced = applyReadonly(disk, position);
+        showReadonly(holder, position);
+        if (!iso) return;
         updatingViews = true;
         try {
-            holder.switchReadonly.setChecked(disk.optBoolean("readonly", false));
-            holder.switchReadonly.setEnabled(!forced);
-            if (iso) holder.btnBus.setSelectedItem(DiskBus.CDROM);
+            holder.btnBus.setSelectedItem(DiskBus.CDROM);
         } finally {
             updatingViews = false;
         }
@@ -267,18 +277,38 @@ public final class VMDiskEditAdapter extends CardItemAdapter<VMDiskEditViewHolde
         return R.layout.item_vm_disk_edit;
     }
 
+    /** Shows the row's effective read-only without recording it as the user's choice. */
+    private void showReadonly(@NonNull VMDiskEditViewHolder holder, int position) {
+        var disk = items.get(position);
+        boolean forced = applyReadonly(disk, position);
+        boolean outer = updatingViews;
+        updatingViews = true;
+        try {
+            holder.switchReadonly.setChecked(disk.optBoolean("readonly", false));
+            holder.switchReadonly.setEnabled(!forced);
+        } finally {
+            updatingViews = outer;
+        }
+    }
+
+    @Override
+    public void onBindViewHolder(@NonNull VMDiskEditViewHolder holder, int position, @NonNull List<Object> payloads) {
+        if (payloads.isEmpty() || payloads.stream().anyMatch(payload -> payload != PAYLOAD_LOCKS))
+            onBindViewHolder(holder, position);
+        else
+            showReadonly(holder, position);
+    }
+
     @Override
     public void onBindViewHolder(@NonNull VMDiskEditViewHolder holder, int position) {
         var disk = items.get(position);
-        holder.unbindWatcher();
+        holder.unbindWatchers();
         var path = disk.optString("path", "");
         holder.etPath.setText(path);
-        boolean forced = applyReadonly(disk, position);
-        // A recycled holder still carries the previous bind's listener: detach it first, or the
-        // programmatic setChecked below would be recorded as the user's own choice.
+        holder.etOptions.setText(disk.optString("options", ""));
+        // A recycled holder still carries the previous bind's listener.
         holder.switchReadonly.setOnCheckedChangeListener(null);
-        holder.switchReadonly.setChecked(disk.optBoolean("readonly", false));
-        holder.switchReadonly.setEnabled(!forced);
+        showReadonly(holder, position);
         // unselectable PFLASH and fallback to VIRTIO.
         var bus = Enums.optEnum(disk, "bus", DiskBus.VIRTIO);
         var options = busOptions(position);
@@ -317,6 +347,15 @@ public final class VMDiskEditAdapter extends CardItemAdapter<VMDiskEditViewHolde
             }
         };
         holder.etPath.addTextChangedListener(holder.pathWatcher);
+        holder.optionsWatcher = new SimpleTextWatcher() {
+            @Override
+            public void afterTextChanged(Editable s) {
+                int pos = holder.getBindingAdapterPosition();
+                if (pos != RecyclerView.NO_POSITION)
+                    items.get(pos).set("options", s.toString().trim());
+            }
+        };
+        holder.etOptions.addTextChangedListener(holder.optionsWatcher);
         holder.switchReadonly.setOnCheckedChangeListener((btn, checked) -> {
             if (updatingViews) return;
             int pos = holder.getBindingAdapterPosition();
@@ -395,7 +434,10 @@ public final class VMDiskEditAdapter extends CardItemAdapter<VMDiskEditViewHolde
         var live = new AttachmentCursors.LiveRows(
             editingVmId, editingVmName, paths, readonly, position);
         DiskBranchPanel.open(context, path, live, result ->
-            reloadLocks(() -> applyPanelResult(result)));
+            reloadLocks(() -> {
+                applyPanelResult(result);
+                if (onBranchesClosed != null) onBranchesClosed.run();
+            }));
     }
 
     @SuppressLint("NotifyDataSetChanged")

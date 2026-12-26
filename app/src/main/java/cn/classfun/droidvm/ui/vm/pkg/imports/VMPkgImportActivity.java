@@ -41,6 +41,7 @@ import androidx.recyclerview.widget.RecyclerView;
 import com.google.android.material.appbar.CollapsingToolbarLayout;
 import com.google.android.material.appbar.MaterialToolbar;
 import com.google.android.material.button.MaterialButton;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton;
 import com.google.android.material.progressindicator.LinearProgressIndicator;
 
@@ -59,8 +60,11 @@ import java.util.List;
 
 import cn.classfun.droidvm.R;
 import cn.classfun.droidvm.lib.daemon.DaemonConnection;
+import cn.classfun.droidvm.lib.daemon.VmConfigClient;
+import cn.classfun.droidvm.lib.store.base.VmConfigOwnership;
 import cn.classfun.droidvm.lib.pkg.NetworkImportPlan;
 import cn.classfun.droidvm.lib.pkg.PackageConstants;
+import cn.classfun.droidvm.lib.pkg.PackageHostAccess;
 import cn.classfun.droidvm.lib.pkg.PackageInput;
 import cn.classfun.droidvm.lib.pkg.PackageManifest;
 import cn.classfun.droidvm.lib.pkg.Phase;
@@ -71,6 +75,8 @@ import cn.classfun.droidvm.lib.store.network.NetworkConfig;
 import cn.classfun.droidvm.lib.store.network.NetworkStore;
 import cn.classfun.droidvm.lib.store.vm.VMConfig;
 import cn.classfun.droidvm.lib.store.vm.VMStore;
+import cn.classfun.droidvm.lib.store.vm.VmHostAccess;
+import cn.classfun.droidvm.ui.vm.HostAccessText;
 import cn.classfun.droidvm.ui.markdown.MarkdownRender;
 import cn.classfun.droidvm.ui.vm.info.VMInfoActivity;
 import cn.classfun.droidvm.ui.widgets.container.CollapsibleContainer;
@@ -78,6 +84,7 @@ import cn.classfun.droidvm.ui.widgets.row.TextInputRowWidget;
 
 public final class VMPkgImportActivity extends AppCompatActivity
     implements DaemonConnection.EventListener {
+    private final java.util.concurrent.atomic.AtomicBoolean finalizingImport = new java.util.concurrent.atomic.AtomicBoolean();
     private static final String TAG = "VMPkgImport";
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final String defaultPath = pathJoin(externalPath(), "DroidVM");
@@ -106,6 +113,8 @@ public final class VMPkgImportActivity extends AppCompatActivity
     // sub-volume (.NNN) is chosen so preview/import target the master directly.
     private String masterRealPath;
     private PackageManifest preview;
+    /** What droidvmd would remove from the previewed VM unless the import accepts it. */
+    private List<VmHostAccess.Finding> previewHostAccess = List.of();
     private VMPkgImportDiskAdapter diskAdapter;
     private final List<VMPkgImportNetworkBinder> networkBinders = new ArrayList<>();
     /** Loaded when a package is previewed; what the cards check themselves against. */
@@ -212,8 +221,13 @@ public final class VMPkgImportActivity extends AppCompatActivity
         tvStatus.setText(R.string.vmpkg_import_reading);
         runOnPool(() -> {
             try {
-                preview = readPreviewManifest(uri);
-                mainHandler.post(this::showPreview);
+                var manifest = readPreviewManifest(uri);
+                var hostAccess = PackageHostAccess.of(manifest);
+                mainHandler.post(() -> {
+                    preview = manifest;
+                    previewHostAccess = hostAccess;
+                    showPreview();
+                });
             } catch (Exception e) {
                 mainHandler.post(() -> showError(getString(R.string.vmpkg_import_invalid, e.getMessage())));
             }
@@ -354,7 +368,28 @@ public final class VMPkgImportActivity extends AppCompatActivity
         return arr;
     }
 
+    /**
+     * Asks first when the packaged VM reaches the host (shared host directories, VM process
+     * environment, raw VMM arguments, host serial paths, boot files the package does not supply):
+     * the VM process runs as root, and droidvmd removes those options unless told to keep them.
+     */
     private void doImport() {
+        if (pickedUri == null || preview == null || importing) return;
+        if (previewHostAccess.isEmpty()) {
+            startImport(false);
+            return;
+        }
+        new MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.host_access_title)
+            .setMessage(getString(R.string.vmpkg_host_access_message,
+                HostAccessText.describe(this, previewHostAccess)))
+            .setPositiveButton(R.string.vmpkg_host_access_strip, (d, w) -> startImport(false))
+            .setNeutralButton(R.string.host_access_keep, (d, w) -> startImport(true))
+            .setNegativeButton(android.R.string.cancel, null)
+            .show();
+    }
+
+    private void startImport(boolean acceptHostAccess) {
         if (pickedUri == null || preview == null || importing) return;
         // Prefer the master path resolved at pick time; the daemon maps any
         // .NNN sub-volume to its master anyway.
@@ -373,16 +408,20 @@ public final class VMPkgImportActivity extends AppCompatActivity
             showError(getString(R.string.vmpkg_import_failed, e.getMessage()));
             return;
         }
+        finalizingImport.set(false);
         setImporting(true);
         tvError.setVisibility(GONE);
         tvStatus.setText(R.string.vmpkg_import_running);
         tvFile.setText("");
         tvProgressDetail.setText("");
         var conn = DaemonConnection.getInstance();
-        conn.buildRequest("vm_import")
+        var request = conn.buildRequest("vm_import")
             .put("src_path", srcPath)
             .put("target_dir", targetFolder().getPath())
-            .put("network_plan", buildNetworkPlan())
+            .put("network_plan", buildNetworkPlan());
+        // Absent means "remove", which every daemon handles; send only an explicit keep.
+        if (acceptHostAccess) request.put("accept_host_access", true);
+        request
             .onResponse(resp -> {
                 var tid = resp.optString("task_id", "");
                 if (!tid.isEmpty()) pendingTaskId = tid;
@@ -411,6 +450,28 @@ public final class VMPkgImportActivity extends AppCompatActivity
         var vmId = data.optString("vm_id", "");
         var disks = data.optJSONArray("disks");
         var networks = data.optJSONArray("networks");
+        if (phase == Phase.DONE && data.optInt("host_access_count", 0) > 0 && !data.optBoolean("host_access_accepted", false)) {
+            int removed = data.optInt("host_access_count", 0);
+            mainHandler.post(() -> Toast.makeText(this,
+                getString(R.string.vmpkg_host_access_removed, removed), LENGTH_LONG).show());
+        }
+        // Disk parameters the daemon would refuse at launch are dropped from the package, not
+        // imported for the first start to fail on; say which, in the daemon's words.
+        var warnings = data.optJSONArray("warnings");
+        if (phase == Phase.DONE && warnings != null && warnings.length() > 0) {
+            var lines = new StringBuilder();
+            for (int i = 0; i < warnings.length(); i++)
+                lines.append("\n- ").append(warnings.optString(i));
+            var text = lines.toString();
+            mainHandler.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                new MaterialAlertDialogBuilder(this)
+                    .setTitle(R.string.vmpkg_import_warnings_title)
+                    .setMessage(getString(R.string.vmpkg_import_warnings_message, text))
+                    .setPositiveButton(android.R.string.ok, null)
+                    .show();
+            });
+        }
         mainHandler.post(() -> onProgress(
             phase, done, total, file,
             bytesDone, bytesTotal,
@@ -471,62 +532,94 @@ public final class VMPkgImportActivity extends AppCompatActivity
         @NonNull JSONArray disks,
         @NonNull JSONArray networks
     ) {
-        DaemonConnection.getInstance().buildRequest("vm_get")
-            .put("vm_id", vmId)
-            .onResponse(resp -> persistImport(resp.optJSONObject("data"), disks, networks))
-            .onUnsuccessful(resp -> onImportFailure(resp.optString("message", "request failed")))
-            .onError(e -> onImportFailure(e.getMessage()))
-            .invoke();
+        if (!finalizingImport.compareAndSet(false, true)) return;
+        runOnPool(() -> {
+            try {
+                var connection = DaemonConnection.getInstance();
+                var client = new VmConfigClient(connection::request);
+                boolean nativeConfig = client.supported();
+                final VMConfig vm;
+                if (nativeConfig) {
+                    // A native import must already have committed. Use the paged
+                    // document, not vm_get's bounded runtime projection.
+                    vm = new VMStore(client.read().document()).findById(vmId);
+                    if (vm == null) throw new IOException("Imported VM is not persisted by the native service");
+                } else {
+                    var response = connection.request(new JSONObject().put("command", "vm_get").put("vm_id", vmId));
+                    if (!response.getBoolean("success")) throw new IOException(response.optString("message", "request failed"));
+                    vm = new VMConfig(response.getJSONObject("data"));
+                }
+                persistImport(vm, disks, networks, nativeConfig);
+            } catch (Exception error) { onImportFailure(error.getMessage()); }
+        });
     }
 
     private void persistImport(
-        @Nullable JSONObject vmJson,
+        @NonNull VMConfig vm,
         @NonNull JSONArray disks,
-        @NonNull JSONArray networks
+        @NonNull JSONArray networks,
+        boolean nativeConfig
     ) {
         try {
-            if (vmJson == null) throw new IllegalArgumentException("missing VM config");
-            var vm = new VMConfig(vmJson);
-            var vmStore = new VMStore();
-            vmStore.load(this);
-            if (vmStore.findById(vm.getId()) == null) vmStore.add(vm);
-            else vmStore.update(vm);
-            var diskStore = new DiskStore();
-            diskStore.load(this);
-            var pathByArchive = new HashMap<String, String>();
-            for (int i = 0; i < disks.length(); i++) {
-                var diskJson = disks.optJSONObject(i);
-                if (diskJson == null) continue;
-                var path = diskJson.optString("path");
-                var file = new File(path);
-                var folder = file.getParent();
-                var name = file.getName();
-                if (path.isEmpty()) {
-                    name = diskJson.optString("name", "");
-                    folder = diskJson.optString("folder", "");
-                    path = pathJoin(folder, name);
+            var joint = new cn.classfun.droidvm.lib.daemon.ConfigurationClient(
+                request -> DaemonConnection.getInstance().request(request));
+            if (nativeConfig && joint.supported()) {
+                // The package task owns the joint commit. Completion never writes a second
+                // registry version or recreates entries removed after the task finished.
+                verifyImportedDisks(disks);
+            } else {
+                var diskStore = new DiskStore();
+                if (!diskStore.load(this)) throw new IOException("Cannot read imported disk registry");
+                var pathByArchive = new HashMap<String, String>();
+                for (int i = 0; i < disks.length(); i++) {
+                    var diskJson = disks.optJSONObject(i);
+                    if (diskJson == null) continue;
+                    var path = diskJson.optString("path");
+                    var file = new File(path);
+                    var folder = file.getParent();
+                    var name = file.getName();
+                    if (path.isEmpty()) {
+                        name = diskJson.optString("name", "");
+                        folder = diskJson.optString("folder", "");
+                        path = pathJoin(folder, name);
+                    }
+                    var archive = diskJson.optString("archive_path", "");
+                    if (!archive.isEmpty() && !path.isEmpty()) pathByArchive.put(archive, path);
+                    if (!path.isEmpty() && diskStore.findByPath(path) != null) continue;
+                    var disk = new DiskConfig();
+                    disk.setName(name);
+                    disk.item.set("folder", folder == null ? "" : folder);
+                    diskStore.add(disk);
                 }
-                var archive = diskJson.optString("archive_path", "");
-                if (!archive.isEmpty() && !path.isEmpty()) pathByArchive.put(archive, path);
-                if (!path.isEmpty() && diskStore.findByPath(path) != null) continue;
-                var disk = new DiskConfig();
-                disk.setName(name);
-                disk.item.set("folder", folder == null ? "" : folder);
-                diskStore.add(disk);
-            }
-            linkImportedChains(diskStore, disks, pathByArchive);
-            var networkStore = new NetworkStore();
-            networkStore.load(this);
-            for (int i = 0; i < networks.length(); i++) {
-                var netJson = networks.optJSONObject(i);
-                if (netJson == null) continue;
-                var net = new NetworkConfig(netJson);
-                if (networkStore.findById(net.getId()) == null) networkStore.add(net);
-            }
-            vmStore.save(this);
-            diskStore.save(this);
-            networkStore.save(this);
+                linkImportedChains(diskStore, disks, pathByArchive);
+                // Native import creates networks through its persistent network service.
+                // The legacy Java path still requires the UI to persist that result.
+                if (!nativeConfig) {
+                    var networkStore = new NetworkStore();
+                    if (!networkStore.load(this)) throw new IOException("Cannot read imported networks");
+                    for (int i = 0; i < networks.length(); i++) {
+                        var netJson = networks.optJSONObject(i);
+                        if (netJson == null) continue;
+                        var net = new NetworkConfig(netJson);
+                        if (networkStore.findById(net.getId()) == null) networkStore.add(net);
+                    }
+                    if (!networkStore.save(this)) throw new IOException("Cannot save imported networks");
+                }
+                if (!diskStore.save(this)) throw new IOException("Cannot save imported disk registry");
+                if (!nativeConfig) {
+                    VmConfigOwnership.legacyWrite(getFilesDir(), () -> {
+                        var vmStore = new VMStore();
+                        if (!vmStore.load(this)) throw new IOException("Cannot read VM configuration");
+                        // Replayed completion must not overwrite later edits to an existing VM.
+                        if (vmStore.findById(vm.getId()) == null) {
+                            vmStore.add(vm);
+                            if (!vmStore.save(this)) throw new IOException("Cannot save imported VM");
+                        }
+                    });
+                }
+                }
             mainHandler.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
                 setImporting(false);
                 pendingTaskId = null;
                 tvStatus.setText(getString(R.string.vmpkg_import_success, vm.getName()));
@@ -539,6 +632,33 @@ public final class VMPkgImportActivity extends AppCompatActivity
             });
         } catch (Exception e) {
             onImportFailure(e.getMessage());
+        }
+    }
+
+    /** Worker-only confirmation; never repair an uncertain import through local files. */
+    private void verifyImportedDisks(JSONArray imported) throws Exception {
+        var client = new cn.classfun.droidvm.lib.daemon.DiskConfigClient(
+            request -> DaemonConnection.getInstance().request(request));
+        var snapshot = client.read();
+        if (!snapshot.persisted || snapshot.durabilityUncertain)
+            throw new IOException("Imported disk registry is not durably confirmed");
+        var store = new DiskStore(snapshot.document());
+        var byArchive = new HashMap<String, DiskConfig>();
+        for (int i = 0; i < imported.length(); i++) {
+            var entry = imported.getJSONObject(i);
+            var disk = store.findByPath(entry.getString("path"));
+            if (disk == null) throw new IOException("Imported disk is no longer registered; reload");
+            if (byArchive.put(entry.getString("archive_path"), disk) != null)
+                throw new IOException("Repeated imported disk archive path");
+        }
+        for (int i = 0; i < imported.length(); i++) {
+            var entry = imported.getJSONObject(i);
+            var disk = byArchive.get(entry.getString("archive_path"));
+            var backing = entry.optString("backing_archive", "");
+            var parent = byArchive.get(backing);
+            if (backing.isEmpty() ? disk.getParentId() != null
+                    : parent == null || !parent.getId().equals(disk.getParentId()))
+                throw new IOException("Imported disk chain changed; reload");
         }
     }
 
@@ -570,6 +690,7 @@ public final class VMPkgImportActivity extends AppCompatActivity
     private void onImportFailure(@Nullable String msg) {
         var message = msg == null ? "Unknown error" : msg;
         mainHandler.post(() -> {
+            if (isFinishing() || isDestroyed()) return;
             setImporting(false);
             pendingTaskId = null;
             tvStatus.setText(getString(R.string.vmpkg_import_failed, message));

@@ -12,6 +12,7 @@ import static cn.classfun.droidvm.lib.utils.StringUtils.getEditText;
 
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.TextView;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -20,6 +21,7 @@ import com.google.android.material.textfield.TextInputEditText;
 
 import cn.classfun.droidvm.R;
 import cn.classfun.droidvm.lib.daemon.DaemonConnection;
+import cn.classfun.droidvm.lib.data.SocIdentity;
 import cn.classfun.droidvm.lib.natives.VulkanBlitProbe;
 import cn.classfun.droidvm.lib.store.vm.VMBackend;
 import cn.classfun.droidvm.lib.store.vm.VMConfig;
@@ -27,6 +29,8 @@ import cn.classfun.droidvm.lib.store.vm.VMStore;
 import cn.classfun.droidvm.lib.store.vm.DisplayExporter;
 import cn.classfun.droidvm.lib.store.vm.VMScreenConfig;
 import cn.classfun.droidvm.lib.store.vm.VpuConfig;
+import cn.classfun.droidvm.lib.store.vm.VpuDecoderBackend;
+import cn.classfun.droidvm.lib.store.vm.VpuEncoderBackend;
 import cn.classfun.droidvm.lib.store.vm.GpuApi;
 import cn.classfun.droidvm.lib.store.vm.GpuBackend;
 import cn.classfun.droidvm.lib.store.vm.GpuBlitProvider;
@@ -39,10 +43,12 @@ import cn.classfun.droidvm.ui.vm.edit.VMEditActivity;
 import cn.classfun.droidvm.ui.vm.edit.base.VMEditBaseTab;
 import cn.classfun.droidvm.ui.vm.edit.base.VMEditTab;
 import cn.classfun.droidvm.ui.vm.edit.basic.VMEditBasicTab;
+import cn.classfun.droidvm.ui.vm.edit.peripheral.VMEditPeripheralTab;
 import cn.classfun.droidvm.ui.widgets.row.ChooseRowWidget;
 import cn.classfun.droidvm.ui.widgets.row.SwitchRowWidget;
 import cn.classfun.droidvm.ui.widgets.row.TextRowWidget;
 import cn.classfun.droidvm.ui.widgets.tools.CpuCorePickerDialog;
+import cn.classfun.droidvm.ui.widgets.tools.PickerButtonWidget;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -68,6 +74,7 @@ public final class VMEditGraphicsTab extends VMEditBaseTab {
     private SwitchRowWidget swGpuRtPrio;
     private SwitchRowWidget swGpuDynamicVram;
     private TextInputEditText etGpuHostPoolMb;
+    private TextInputEditText etGpuVramMb;
     private TextInputEditText etGpuVramQuotaMb;
     private TextInputEditText etGpuVramFolioThresholdKb;
     private TextInputEditText etGpuGuestPoolMb;
@@ -87,6 +94,14 @@ public final class VMEditGraphicsTab extends VMEditBaseTab {
     private SwitchRowWidget swGpuCgroup;
     private SwitchRowWidget swVpuEnabled;
     private View vpuOptions;
+    private TextView tvVpuCameraOffNote;
+    private SwitchRowWidget swCameraKeepScreenOn;
+    private SwitchRowWidget swVpuCodecEnabled;
+    private View vpuCodecBackendOptions;
+    private PickerButtonWidget chooseVpuDecoderBackend;
+    private TextView tvVpuDecoderBackendNote;
+    private PickerButtonWidget chooseVpuEncoderBackend;
+    private TextView tvVpuEncoderBackendNote;
     private View mediaGuestPoolOptions;
     private TextInputEditText etMediaHostPoolMb;
     private TextInputEditText etMediaGuestPoolMb;
@@ -122,6 +137,7 @@ public final class VMEditGraphicsTab extends VMEditBaseTab {
         etGpuDrm2KgslPoolMb = view.findViewById(R.id.et_gpu_drm2kgsl_pool_mb);
         etGpuHostPoolMb = view.findViewById(R.id.et_gpu_host_pool_mb);
         etGpuVenusPoolMb = view.findViewById(R.id.et_gpu_venus_pool_mb);
+        etGpuVramMb = view.findViewById(R.id.et_gpu_vram_mb);
         etGpuVramQuotaMb = view.findViewById(R.id.et_gpu_vram_quota_mb);
         etGpuVramFolioThresholdKb =
             view.findViewById(R.id.et_gpu_vram_folio_threshold_kb);
@@ -150,6 +166,16 @@ public final class VMEditGraphicsTab extends VMEditBaseTab {
         swGpuCgroup = view.findViewById(R.id.sw_gpu_cgroup);
         swVpuEnabled = view.findViewById(R.id.sw_vpu_enabled);
         vpuOptions = view.findViewById(R.id.vpu_options);
+        tvVpuCameraOffNote = view.findViewById(R.id.tv_vpu_camera_off_note);
+        swCameraKeepScreenOn = view.findViewById(R.id.sw_camera_keep_screen_on);
+        swVpuCodecEnabled = view.findViewById(R.id.sw_vpu_codec_enabled);
+        vpuCodecBackendOptions = view.findViewById(R.id.vpu_codec_backend_options);
+        chooseVpuDecoderBackend = view.findViewById(R.id.btn_vpu_decoder_backend);
+        tvVpuDecoderBackendNote = view.findViewById(R.id.tv_vpu_decoder_backend_note);
+        chooseVpuDecoderBackend.configure(VpuDecoderBackend.class, VpuDecoderBackend.MEDIACODEC);
+        chooseVpuEncoderBackend = view.findViewById(R.id.btn_vpu_encoder_backend);
+        tvVpuEncoderBackendNote = view.findViewById(R.id.tv_vpu_encoder_backend_note);
+        chooseVpuEncoderBackend.configure(VpuEncoderBackend.class, VpuEncoderBackend.MEDIACODEC);
         mediaGuestPoolOptions = view.findViewById(R.id.media_guest_pool_options);
         etMediaHostPoolMb = view.findViewById(R.id.et_media_host_pool_mb);
         etMediaGuestPoolMb = view.findViewById(R.id.et_media_guest_pool_mb);
@@ -180,15 +206,27 @@ public final class VMEditGraphicsTab extends VMEditBaseTab {
             updateVramAllocVisibility();
         });
         chooseGpuBackend.configure(GpuBackend.class, GpuBackend.GPU_VIRGLRENDERER);
+        // gfxstream is built for Adreno: its host renderer wants a Qualcomm Vulkan ICD, and
+        // the daemon has no O1 path for it. Listed and refused, the same way the modes and
+        // providers this build cannot run are, so the menu still says what exists.
+        if (SocIdentity.isXringO1())
+            chooseGpuBackend.setDisabledItems(
+                parent.getString(R.string.create_vm_option_not_implemented),
+                GpuBackend.GPU_GFXSTREAM);
         // GPU-blit provider for the native display's scanout composite -- a peer set of Vulkan
         // drivers plus an Off (CPU copy) escape. TURNIP/SYSTEM/OFF are wired (SYSTEM points the
         // bridge at the SoC's vendor Vulkan and degrades to the CPU copy if it lacks the extensions);
         // only PANVK is not built yet, so it is listed and refused -- same as the render provider's
         // PanVK and virglrenderer's GL mode. configure() lands on turnip, which is where a config
         // that still names PanVK ends up too.
-        chooseDisplayBlitProvider.configure(GpuBlitProvider.class, GpuBlitProvider.TURNIP);
-        chooseDisplayBlitProvider.setDisabledItems(
-            parent.getString(R.string.create_vm_option_not_implemented), GpuBlitProvider.PANVK);
+        chooseDisplayBlitProvider.configure(GpuBlitProvider.class, defaultBlitProvider());
+        if (SocIdentity.isXringO1())
+            chooseDisplayBlitProvider.setDisabledItems(
+                parent.getString(R.string.create_vm_option_not_implemented),
+                GpuBlitProvider.PANVK, GpuBlitProvider.TURNIP);
+        else
+            chooseDisplayBlitProvider.setDisabledItems(
+                parent.getString(R.string.create_vm_option_not_implemented), GpuBlitProvider.PANVK);
         chooseDisplayBlitProvider.setOnValueChangedListener((o, n) -> {
             // The system driver is a peer, gated by the same rule as the others: it is usable
             // only if it exposes the blit's extensions. Probe the real driver and, if it is
@@ -250,6 +288,9 @@ public final class VMEditGraphicsTab extends VMEditBaseTab {
         });
         rowGpuCgroupCpus.setOnClickListener(v -> showGpuCpusPicker());
         swVpuEnabled.setOnCheckedChangeListener(() -> updateVpuVisibility());
+        swVpuCodecEnabled.setOnCheckedChangeListener(() -> updateVpuVisibility());
+        chooseVpuDecoderBackend.setOnValueChangedListener(() -> updateVpuBackendNotes());
+        chooseVpuEncoderBackend.setOnValueChangedListener(() -> updateVpuBackendNotes());
         // RT is only offered on top of a cpuset with cores in it. The switch is inside the
         // cpuset block, so it is already hidden when the block is off; this catches the one
         // reachable gap -- the block on, but every core cleared in the picker.
@@ -382,6 +423,8 @@ public final class VMEditGraphicsTab extends VMEditBaseTab {
         etGpuVenusPoolMb.setText(String.valueOf(item.optLong("gpu_venus_pool_mb", 256)));
         // A quota, not an allocation: crosvm meters host-visible memory against this rather
         // than reserving any. Only read when guest-alloc is off.
+        long vram = item.optLong("gpu_vram_mb", -1);
+        etGpuVramMb.setText(vram < 0 ? "" : String.valueOf(vram));
         etGpuVramQuotaMb.setText(String.valueOf(item.optLong("gpu_vram_quota_mb", 2048)));
         etGpuVramFolioThresholdKb.setText(String.valueOf(
             item.optLong("gpu_vram_folio_threshold_kb", 1024)));
@@ -427,7 +470,7 @@ public final class VMEditGraphicsTab extends VMEditBaseTab {
         if (gpuProvider != GpuProvider.NONE && chooseGpuProvider.getVisibility() == VISIBLE)
             reset |= !chooseGpuProvider.setSelectedItem(gpuProvider);
         reset |= !chooseDisplayBlitProvider.setSelectedItem(
-            optEnum(item, "display_blit_provider", GpuBlitProvider.TURNIP));
+            optEnum(item, "display_blit_provider", defaultBlitProvider()));
         // Once, however many rows moved: this VM was stored asking for something the build no
         // longer offers, and what is on screen is not what was saved. Saying nothing would leave
         // the user to notice on their own that their renderer had changed under them -- and only
@@ -438,6 +481,11 @@ public final class VMEditGraphicsTab extends VMEditBaseTab {
         updateVramAllocVisibility();
         swGpuCgroup.setChecked(item.optBoolean(CpuPlacementPlan.KEY_GPU_CGROUP, false));
         swVpuEnabled.setChecked(VpuConfig.isEnabled(item));
+        swVpuCodecEnabled.setChecked(VpuConfig.isCodecEnabled(item));
+        swCameraKeepScreenOn.setChecked(VpuConfig.isCameraKeepScreenOn(item));
+        chooseVpuDecoderBackend.setSelectedItem(VpuConfig.getDecoderBackend(item));
+        chooseVpuEncoderBackend.setSelectedItem(VpuConfig.getEncoderBackend(item));
+        updateVpuBackendNotes();
         etMediaHostPoolMb.setText(String.valueOf(VpuConfig.getHostPoolMb(item)));
         etMediaGuestPoolMb.setText(String.valueOf(VpuConfig.getGuestPoolMb(item)));
         updateVpuVisibility();
@@ -470,12 +518,19 @@ public final class VMEditGraphicsTab extends VMEditBaseTab {
     public boolean validateInput(@NonNull VMStore store) {
         if (!validateScreenGeometry()) return false;
         if (!checkInputField(etGpuHostPoolMb, false, 0, 65536)) return false;
+        if (screenGpu0.isScreenEnabled() && !checkInputField(etGpuVramMb, true, 1, 1048576))
+            return false;
         if (!checkInputField(etGpuVramQuotaMb, false, 0, 65536)) return false;
         if (!checkInputField(etGpuVramFolioThresholdKb, false, 0, 1048576)) return false;
         if (!checkInputField(etGpuGuestPoolMb, false, 0, 65536)) return false;
         if (!checkInputField(etGpuPoolBlobMaxKb, false, 0, 1048576)) return false;
         if (swVpuEnabled.isChecked()) {
-            if (!checkInputField(etMediaHostPoolMb, false, 0, 65536)) return false;
+            // Minimum 1, not 0: with the switch on the host pool is always passed, and a stored
+            // zero is the one size the daemon cannot honour -- on Gunyah crosvm refuses to
+            // create a virtio-media device without a media_host pool, so it substitutes the
+            // default and the VM runs with a size nobody typed. VpuConfig.hostPoolMbFor keeps
+            // the substitution for configs written before this check existed.
+            if (!checkInputField(etMediaHostPoolMb, false, 1, 65536)) return false;
             // Checked only when it is offered: a hidden field holds whatever the config carried
             // over from another protection mode, and rejecting a value nobody can see or edit
             // would make the VM unsaveable for a reason the screen does not show.
@@ -577,7 +632,8 @@ public final class VMEditGraphicsTab extends VMEditBaseTab {
         // pool is offered at all. Nothing tells this tab when that changes, so ask on the way in.
         updateVramAllocVisibility();
         // Same reason: the media guest pool is only offered to a VM whose memory the host cannot
-        // read, which is also decided over there.
+        // read, which is also decided over there -- and the camera-off note depends on the
+        // peripheral tab's rows, which loadConfig() cannot see and the user may have changed.
         updateVpuVisibility();
     }
 
@@ -628,6 +684,56 @@ public final class VMEditGraphicsTab extends VMEditBaseTab {
         vpuOptions.setVisibility(enabled ? VISIBLE : GONE);
         mediaGuestPoolOptions.setVisibility(
             enabled && VpuConfig.guestPoolApplies(currentProtectedVm()) ? VISIBLE : GONE);
+        // The backends are a property of the codec devices: no devices, no choice.
+        vpuCodecBackendOptions.setVisibility(
+            enabled && swVpuCodecEnabled.isChecked() ? VISIBLE : GONE);
+        // The cross-tab consequence, on its own view outside the block: it is the switch being
+        // *off* that makes it true, and the block is hidden in exactly that case. Turning the
+        // switch off is not blocked -- someone may be freeing the memory and know what it costs
+        // them -- but a camera row that will not be attached is not something to find out from a
+        // log line after the VM boots without it.
+        tvVpuCameraOffNote.setVisibility(!enabled && hasMediaPeripheral() ? VISIBLE : GONE);
+    }
+
+    /**
+     * Whether the peripheral tab's unsaved rows carry a device that only exists with the VPU on.
+     * Live from that tab, for the reason the protection mode is read live from the basic one;
+     * {@code onTabShown} asks again on the way in, since this tab is loaded before that one.
+     */
+    private boolean hasMediaPeripheral() {
+        try {
+            var peripheral = (VMEditPeripheralTab) parent.getTab(VMEditTab.TAB_PERIPHERAL);
+            return peripheral.hasVpuPeripheral();
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Turns video acceleration on for a media peripheral that was just added on another tab.
+     * Returns true when this actually changed something, so the caller only tells the user about
+     * a switch it moved. Made on the widget: it is where the pending value lives until
+     * {@link #saveConfig} writes it.
+     */
+    public boolean enableVpuForMediaDevice() {
+        if (swVpuEnabled.isChecked()) return false;
+        // Fires the checked-change listener, which is what refreshes the pool fields and note.
+        swVpuEnabled.setChecked(true);
+        return true;
+    }
+
+    /** What each chosen codec backend is and asks of the guest, under its picker. */
+    private void updateVpuBackendNotes() {
+        VpuDecoderBackend decoder = chooseVpuDecoderBackend.getSelectedItem();
+        tvVpuDecoderBackendNote.setText(
+            decoder == VpuDecoderBackend.MSM_VIDC ? R.string.edit_vm_vpu_decoder_backend_note_msm_vidc
+                : decoder == VpuDecoderBackend.AUTO ? R.string.edit_vm_vpu_decoder_backend_note_auto
+                : R.string.edit_vm_vpu_decoder_backend_note_mediacodec);
+        VpuEncoderBackend encoder = chooseVpuEncoderBackend.getSelectedItem();
+        tvVpuEncoderBackendNote.setText(
+            encoder == VpuEncoderBackend.MSM_VIDC ? R.string.edit_vm_vpu_encoder_backend_note_msm_vidc
+                : encoder == VpuEncoderBackend.AUTO ? R.string.edit_vm_vpu_encoder_backend_note_auto
+                : R.string.edit_vm_vpu_encoder_backend_note_mediacodec);
     }
 
     @Override
@@ -666,6 +772,9 @@ public final class VMEditGraphicsTab extends VMEditBaseTab {
             item.set("gpu_drm2kgsl_pool_mb", parseInt(getEditText(etGpuDrm2KgslPoolMb)));
             item.set("gpu_host_pool_mb", parseInt(getEditText(etGpuHostPoolMb)));
             item.set("gpu_venus_pool_mb", parseInt(getEditText(etGpuVenusPoolMb)));
+            String vram = getEditText(etGpuVramMb);
+            if (vram.isEmpty()) item.remove("gpu_vram_mb");
+            else item.set("gpu_vram_mb", parseInt(vram));
             item.set("gpu_vram_quota_mb", parseInt(getEditText(etGpuVramQuotaMb)));
             item.set("gpu_vram_folio_threshold_kb",
                 parseInt(getEditText(etGpuVramFolioThresholdKb)));
@@ -699,6 +808,15 @@ public final class VMEditGraphicsTab extends VMEditBaseTab {
         // decides whether a media_guest pool is created is VpuConfig.guestPoolMbFor, not whether
         // the field was on screen.
         VpuConfig.setGuestPoolMb(item, parseInt(getEditText(etMediaGuestPoolMb)));
+        // Stored whatever the switch says, like the pool sizes: they are subtractions from and
+        // choices within video acceleration, and keeping them lets turning it off and on again
+        // give back the VM that was there before.
+        VpuConfig.setCodecEnabled(item, swVpuCodecEnabled.isChecked());
+        // Stored for every VM and read only by one that runs a camera: the daemon asks for it while
+        // walking the peripheral rows, so adding a camera later does not need this set again.
+        VpuConfig.setCameraKeepScreenOn(item, swCameraKeepScreenOn.isChecked());
+        VpuConfig.setDecoderBackend(item, chooseVpuDecoderBackend.getSelectedItem());
+        VpuConfig.setEncoderBackend(item, chooseVpuEncoderBackend.getSelectedItem());
         item.set(CpuPlacementPlan.KEY_GPU_CGROUP_PATH, getEditText(etGpuCgroupPath).trim());
         item.set(CpuPlacementPlan.KEY_GPU_CGROUP_CPUS, gpuCgroupCpus.trim());
     }
@@ -724,6 +842,19 @@ public final class VMEditGraphicsTab extends VMEditBaseTab {
             // value it refuses, which is also what stops such a VM from being saved back out
             // pointed at a renderer nothing here can run.
             chooseGpuMode.setVisibility(VISIBLE);
+            if (SocIdentity.isXringO1()) {
+                // XRING O1 (ro.soc.model "O1": a Mali GPU, guests run through XHEE). There the
+                // roles are the other way round. OpenGL comes first: it is the path a stock guest
+                // can use, and it needs nothing mapped into a guest that is running. Vulkan is
+                // venus with guest-allocated memory, which the daemon starts beside virgl there
+                // and which needs the guest additions, as it does on Gunyah. Native Context is
+                // KGSL's and stays refused.
+                chooseGpuMode.setItems(GpuMode.OPENGL, GpuMode.VULKAN, GpuMode.NATIVE);
+                chooseGpuMode.setDisabledItems(
+                    parent.getString(R.string.create_vm_option_not_implemented),
+                    GpuMode.NATIVE);
+                return;
+            }
             // First of the set, Native Context, is both what a new VM comes up with and where a
             // stored mode this build will not take ends up; load() restores over it.
             chooseGpuMode.setItems(GpuMode.NATIVE, GpuMode.OPENGL, GpuMode.VULKAN);
@@ -735,6 +866,14 @@ public final class VMEditGraphicsTab extends VMEditBaseTab {
             // all gated on the backend being gfxstream or virglrenderer).
             chooseGpuMode.setVisibility(GONE);
         }
+    }
+
+    // The display blit's default host Vulkan driver. Turnip is Mesa's Adreno driver, so on a
+    // Mali part the daemon refuses to point the blit at it (crosvm_command.cpp reads a stored
+    // TURNIP as SYSTEM on O1); the editor has to agree, or a VM created with the defaults would
+    // say turnip and run on something else.
+    private static GpuBlitProvider defaultBlitProvider() {
+        return SocIdentity.isXringO1() ? GpuBlitProvider.SYSTEM : GpuBlitProvider.TURNIP;
     }
 
     // Which host driver serves the proxied calls. Native has none -- the DRM backend is
@@ -756,12 +895,27 @@ public final class VMEditGraphicsTab extends VMEditBaseTab {
             // Both dlopen whatever ANDROID_EMU_VK_LOADER_PATH names (or the system loader when it
             // is unset), so the choice is identical: bundled turnip, PanVK, or the SoC's stock HAL.
             // PanVK is the one named but not built, so it is listed and refused; setItems lands on
-            // turnip, and a stored PanVK falls back to it rather than being restored unusable.
-            chooseGpuProvider.setItems(
-                GpuProvider.VK_TURNIP, GpuProvider.VK_PANVK, GpuProvider.VK_SYSTEM);
-            chooseGpuProvider.setDisabledItems(
-                parent.getString(R.string.create_vm_option_not_implemented),
-                GpuProvider.VK_PANVK);
+            // the first entry, and a stored value this build refuses falls back to it rather than
+            // being restored unusable.
+            if (SocIdentity.isXringO1()) {
+                // O1 is Mali. The bundled turnip is Mesa's Adreno driver and cannot open the
+                // device, which is why the daemon does not export ANDROID_EMU_VK_LOADER_PATH
+                // there at all; offering it as the default would have venus come up on the
+                // system ICD anyway while the editor claimed otherwise. The SoC's own HAL is
+                // the only one of the three that is real here, so it leads and the other two
+                // are listed and refused.
+                chooseGpuProvider.setItems(
+                    GpuProvider.VK_SYSTEM, GpuProvider.VK_TURNIP, GpuProvider.VK_PANVK);
+                chooseGpuProvider.setDisabledItems(
+                    parent.getString(R.string.create_vm_option_not_implemented),
+                    GpuProvider.VK_TURNIP, GpuProvider.VK_PANVK);
+            } else {
+                chooseGpuProvider.setItems(
+                    GpuProvider.VK_TURNIP, GpuProvider.VK_PANVK, GpuProvider.VK_SYSTEM);
+                chooseGpuProvider.setDisabledItems(
+                    parent.getString(R.string.create_vm_option_not_implemented),
+                    GpuProvider.VK_PANVK);
+            }
         } else if (mode == GpuMode.OPENGL) {
             chooseGpuProvider.setItems(GpuProvider.EGL, GpuProvider.GLES);
             if (isVulkanProvider(chooseGpuProvider.getSelectedItem())
@@ -851,13 +1005,28 @@ public final class VMEditGraphicsTab extends VMEditBaseTab {
      * served on the RFB port instead of beside it.</p>
      */
     private boolean validateScreens() {
+        // An AVF VM has no screen at all, so nothing here takes effect. The rows are kept as they
+        // are for a switch back to crosvm; their defaults must not stop the VM from being saved.
+        if (parent.get("backend", VMBackend.DEFAULT) == VMBackend.AVF) return true;
         var crosvm = parent.get("backend", VMBackend.DEFAULT) == VMBackend.CROSVM;
+        // Same rule the daemon enforces (crosvm_kms_screen): KMS is gpu-0 only, crosvm only,
+        // and the only exporter on the VM, because crosvm replaces its whole backend list.
+        var kms = screenGpu0.isScreenEnabled() && screenGpu0.getExporter() == DisplayExporter.KMS;
+        var fbExports = screenFb.isScreenEnabled() && screenFb.getExporter() != DisplayExporter.NONE;
+        if (screenFb.isScreenEnabled() && screenFb.getExporter() == DisplayExporter.KMS)
+            return showValidateFailed(R.string.create_vm_error_kms_display_rules);
+        if (kms && (!crosvm || fbExports))
+            return showValidateFailed(R.string.create_vm_error_kms_display_rules);
         for (var row : new ScreenBindingRow[]{screenGpu0, screenFb}) {
             if (!row.isScreenEnabled()) continue;
             if (row.getExporter() == DisplayExporter.NATIVE && !crosvm)
                 return showValidateFailed(R.string.create_vm_error_native_display_only_crosvm);
-            if (row.getExporter() != DisplayExporter.VNC) continue;
+            if (row.getExporter() == DisplayExporter.WEBRTC && !crosvm)
+                return showValidateFailed(R.string.create_vm_error_webrtc_only_crosvm);
+            if (row.getExporter() != DisplayExporter.VNC
+                && row.getExporter() != DisplayExporter.WEBRTC) continue;
             if (!row.validateVncHost()) return false;
+            if (row.getExporter() == DisplayExporter.WEBRTC && !row.validateWebrtc()) return false;
             if (!checkInputField(row.portField(), true, 1024, 65535)) return false;
         }
         return validateNoPortCollision();
@@ -871,7 +1040,8 @@ public final class VMEditGraphicsTab extends VMEditBaseTab {
         var fields = new ArrayList<TextInputEditText>();
         var ports = new ArrayList<Integer>();
         for (var row : new ScreenBindingRow[]{screenGpu0, screenFb}) {
-            if (!row.isScreenEnabled() || row.getExporter() != DisplayExporter.VNC) continue;
+            if (!row.isScreenEnabled() || (row.getExporter() != DisplayExporter.VNC
+                && row.getExporter() != DisplayExporter.WEBRTC)) continue;
             fields.add(row.portField());
             ports.add(row.typedVncPort());
         }

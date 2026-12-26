@@ -12,7 +12,7 @@
     <LinearLayout
         android:id="@+id/extra_keys_row1"
         android:layout_width="match_parent"
-        android:layout_height="40dp"
+        android:layout_height="@dimen/console_key_row_height"
         android:background="@color/extra_keys_background"
         android:orientation="horizontal"
         android:visibility="gone">
@@ -63,7 +63,7 @@
     <LinearLayout
         android:id="@+id/extra_keys_row2"
         android:layout_width="match_parent"
-        android:layout_height="40dp"
+        android:layout_height="@dimen/console_key_row_height"
         android:background="@color/extra_keys_background"
         android:orientation="horizontal"
         android:visibility="gone">

@@ -3,6 +3,8 @@
 // Additional permissions apply; see ADDITIONAL-PERMISSIONS in the repository root.
 package cn.classfun.droidvm.ui.vm.edit.basic;
 
+import com.google.android.material.chip.Chip;
+import com.google.android.material.chip.ChipGroup;
 import static android.view.View.GONE;
 import static android.view.View.VISIBLE;
 import static java.lang.Integer.parseInt;
@@ -40,6 +42,7 @@ import cn.classfun.droidvm.lib.size.SizeUnit;
 import cn.classfun.droidvm.lib.store.vm.VMConfig;
 import cn.classfun.droidvm.lib.store.vm.VMHypervisor;
 import cn.classfun.droidvm.lib.store.vm.VMStore;
+import cn.classfun.droidvm.lib.store.vm.VirtioTransport;
 import cn.classfun.droidvm.lib.utils.CpuUtils;
 import cn.classfun.droidvm.ui.vm.edit.VMEditActivity;
 import cn.classfun.droidvm.ui.vm.notes.VMNotesActivity;
@@ -54,6 +57,7 @@ public final class VMEditBasicTab extends VMEditBaseTab {
     private static final int MAX_VCPUS = 64;
     private TextInputRowWidget inputName;
     private TextInputRowWidget inputMemory;
+    private SwitchRowWidget swMemoryAuto;
     private TextInputRowWidget inputCpu;
     private TextInputRowWidget inputSwiotlb;
     private SwitchRowWidget swBalloon;
@@ -62,11 +66,15 @@ public final class VMEditBasicTab extends VMEditBaseTab {
     private SwitchRowWidget swSmt;
     private SwitchRowWidget swSandbox;
     private SwitchRowWidget swHugepages;
+    private SwitchRowWidget swPciMsi;
     private SwitchRowWidget swDebug;
     private ChooseRowWidget choosePrepareLendMthp;
     private ChooseRowWidget chooseProtectedVm;
     private ChooseRowWidget chooseBackend;
     private ChooseRowWidget chooseHypervisor;
+    private ChooseRowWidget chooseVirtioTransport;
+    private View virtioMmioOptions;
+    private ChipGroup chipsVirtioMmio;
     private TextView tvNotesSummary;
     private MaterialButton btnEditNotes;
     private ActivityResultLauncher<Intent> notesLauncher;
@@ -99,6 +107,7 @@ public final class VMEditBasicTab extends VMEditBaseTab {
         tvNotesSummary = view.findViewById(R.id.tv_notes_summary);
         btnEditNotes = view.findViewById(R.id.btn_edit_notes);
         inputMemory = view.findViewById(R.id.input_memory);
+        swMemoryAuto = view.findViewById(R.id.sw_memory_auto);
         inputCpu = view.findViewById(R.id.input_cpu);
         inputSwiotlb = view.findViewById(R.id.input_swiotlb);
         swBalloon = view.findViewById(R.id.sw_balloon);
@@ -107,11 +116,24 @@ public final class VMEditBasicTab extends VMEditBaseTab {
         swSmt = view.findViewById(R.id.sw_smt);
         swSandbox = view.findViewById(R.id.sw_sandbox);
         swHugepages = view.findViewById(R.id.sw_hugepages);
+        swPciMsi = view.findViewById(R.id.sw_pci_msi);
         swDebug = view.findViewById(R.id.sw_debug);
         choosePrepareLendMthp = view.findViewById(R.id.choose_prepare_lend_mthp);
         chooseProtectedVm = view.findViewById(R.id.choose_protected_vm);
         chooseBackend = view.findViewById(R.id.choose_backend);
         chooseHypervisor = view.findViewById(R.id.choose_hypervisor);
+        chooseVirtioTransport = view.findViewById(R.id.choose_virtio_transport);
+        virtioMmioOptions = view.findViewById(R.id.virtio_mmio_options);
+        chipsVirtioMmio = view.findViewById(R.id.chips_virtio_mmio);
+        for (int i = 0; i < VirtioTransport.MMIO_CLASSES.length; i++) {
+            var chip = new Chip(view.getContext(), null,
+                com.google.android.material.R.attr.chipStyle);
+            chip.setCheckable(true);
+            chip.setText(VirtioTransport.MMIO_CLASS_NAMES[i]);
+            chip.setTag(VirtioTransport.MMIO_CLASSES[i]);
+            chipsVirtioMmio.addView(chip);
+        }
+        chooseVirtioTransport.setOnValueChangedListener(this::updateVirtioMmioOptions);
         etExtraOptions = view.findViewById(R.id.et_extra_options);
         etEnvironmentVariables = view.findViewById(R.id.et_environment_variables);
     }
@@ -137,10 +159,12 @@ public final class VMEditBasicTab extends VMEditBaseTab {
         swSmt.setChecked(VMConfig.NEW_VM_DEFAULT_SMT);
         swSandbox.setChecked(false);
         swHugepages.setChecked(VMConfig.NEW_VM_DEFAULT_HUGEPAGES);
+        swPciMsi.setChecked(VMConfig.NEW_VM_DEFAULT_PCI_MSI);
         swDebug.setChecked(false);
         chooseProtectedVm.configure(
             ProtectedVM.class, VMConfig.NEW_VM_DEFAULT_PROTECTED_VM);
         chooseBackend.configure(VMBackend.class, VMBackend.DEFAULT);
+        chooseVirtioTransport.configure(VirtioTransport.class, VirtioTransport.DEFAULT);
         chooseHypervisor.configure(
             VMHypervisor.class, VMHypervisor.defaultForNewVm(VMBackend.DEFAULT));
         choosePrepareLendMthp.configure(
@@ -150,14 +174,18 @@ public final class VMEditBasicTab extends VMEditBaseTab {
         chooseBackend.setOnValueChangedListener((oldValue, newValue) -> {
             parent.put("backend", newValue);
             updateProtectedModes();
+            updateMemoryAutoVisibility();
         });
         chooseHypervisor.setOnValueChangedListener((oldValue, newValue) -> {
             parent.put("hypervisor", newValue);
             updateProtectedModes();
+            updateMemoryAutoVisibility();
         });
+        swMemoryAuto.setOnCheckedChangeListener(this::updateMemoryAutoVisibility);
         chooseProtectedVm.setOnValueChangedListener((oldValue, newValue) -> updateProtectedVisibility());
         updateProtectedModes();
         updateProtectedVisibility();
+        updateMemoryAutoVisibility();
         initCpuTopology();
     }
 
@@ -185,6 +213,7 @@ public final class VMEditBasicTab extends VMEditBaseTab {
         notes = config.getNotes();
         showNotesSummary();
         inputMemory.setValue(item.optLong("memory_mb", 512), SizeUnit.MB);
+        swMemoryAuto.setChecked(item.optBoolean("memory_auto", false));
         inputCpu.setValue(item.optLong("cpu_count", 1));
         inputSwiotlb.setValue(item.optLong("swiotlb_mb", 256), SizeUnit.MB);
         swBalloon.setChecked(item.optBoolean("balloon", false));
@@ -193,9 +222,22 @@ public final class VMEditBasicTab extends VMEditBaseTab {
         swSmt.setChecked(item.optBoolean("smt", false));
         swSandbox.setChecked(item.optBoolean("sandbox", false));
         swHugepages.setChecked(item.optBoolean("hugepages", false));
+        // A VM saved before the switch existed has no key: it gets MSI, as the daemon reads it.
+        swPciMsi.setChecked(item.optBoolean("pci_msi", true));
         swDebug.setChecked(item.optBoolean("strace", false));
         choosePrepareLendMthp.setSelectedItem(LendMthpMode.fromItem(item));
         chooseBackend.setSelectedItem(optEnum(item, "backend", VMBackend.DEFAULT));
+        chooseVirtioTransport.setSelectedItem(VirtioTransport.fromItem(item));
+        var mmio = item.opt(VirtioTransport.MMIO_KEY, null);
+        for (int i = 0; i < chipsVirtioMmio.getChildCount(); i++) {
+            var chip = (Chip) chipsVirtioMmio.getChildAt(i);
+            boolean on = false;
+            if (mmio != null && mmio.is(DataItem.Type.ARRAY))
+                for (int j = 0; j < mmio.size(); j++)
+                    on |= chip.getTag().equals(mmio.optString(j, ""));
+            chip.setChecked(on);
+        }
+        updateVirtioMmioOptions();
         var backend = optEnum(item, "backend", VMBackend.DEFAULT);
         var configuredHypervisor = optEnum(item, "hypervisor", VMHypervisor.DEFAULT);
         var hypervisor = VMHypervisor.resolveConfigured(backend, configuredHypervisor);
@@ -228,13 +270,36 @@ public final class VMEditBasicTab extends VMEditBaseTab {
         loadCpuTopology(item);
         updateProtectedModes();
         updateProtectedVisibility();
+        updateMemoryAutoVisibility();
+    }
+
+    /** Automatic memory is offered only for crosvm on Gunyah. */
+    private boolean memoryAutoSupported() {
+        VMBackend backend = chooseBackend.getSelectedItem();
+        VMHypervisor resolved = VMHypervisor.resolveConfigured(backend, chooseHypervisor.getSelectedItem());
+        return backend == VMBackend.CROSVM && resolved == VMHypervisor.GUNYAH;
+    }
+
+    /**
+     * Whether automatic memory is in effect. Switching to an unsupported pair hides the switch
+     * but keeps its state, so switching back restores the user's choice; while hidden it is
+     * ignored, and the memory field it gives way to is what gets validated and saved.
+     */
+    private boolean memoryAutoEnabled() {
+        return swMemoryAuto.isChecked() && memoryAutoSupported();
+    }
+
+    private void updateMemoryAutoVisibility() {
+        boolean supported = memoryAutoSupported();
+        swMemoryAuto.setVisibility(supported ? VISIBLE : GONE);
+        inputMemory.setVisibility(swMemoryAuto.isChecked() && supported ? GONE : VISIBLE);
     }
 
     private void updateProtectedModes() {
         VMBackend backend = chooseBackend.getSelectedItem();
         VMHypervisor hypervisor = chooseHypervisor.getSelectedItem();
         ProtectedVM selected = chooseProtectedVm.getSelectedItem();
-        chooseProtectedVm.setDefaultItem(ProtectedVM.defaultFor(backend, hypervisor));
+        chooseProtectedVm.setDefaultItem(ProtectedVM.defaultFor(parent, backend, hypervisor));
         if (ProtectedVM.supportsPseudoUnprotected(backend, hypervisor)) {
             chooseProtectedVm.setDisabledItems(null);
         } else {
@@ -368,6 +433,7 @@ public final class VMEditBasicTab extends VMEditBaseTab {
     }
 
     private boolean validateInputMemory(@NonNull VMStore ignored) {
+        if (memoryAutoEnabled()) return true;
         inputMemory.setError(null);
         if (!inputMemory.isInputValid()) {
             inputMemory.setError(parent.getString(R.string.create_vm_error_invalid_number));
@@ -420,12 +486,21 @@ public final class VMEditBasicTab extends VMEditBaseTab {
         return true;
     }
 
+    private void updateVirtioMmioOptions() {
+        virtioMmioOptions.setVisibility(
+            chooseVirtioTransport.getSelectedItem() == VirtioTransport.CUSTOM ? View.VISIBLE : View.GONE);
+    }
+
     @Override
     public boolean validateInput(@NonNull VMStore store) {
         if (!validateInputName(store)) return false;
         if (!validateInputMemory(store)) return false;
         if (!validateInputCpu(store)) return false;
         if (!validateHypervisor(store)) return false;
+        // virtio-mmio is crosvm's: QEMU's devices are PCI.
+        if (chooseBackend.<VMBackend>getSelectedItem() != VMBackend.CROSVM
+            && chooseVirtioTransport.<VirtioTransport>getSelectedItem() != VirtioTransport.PCI)
+            return showValidateFailed(R.string.edit_vm_virtio_crosvm_only);
         if (!validateEnvironmentVariables()) return false;
         if (!validateCpuTopology()) return false;
         return true;
@@ -488,7 +563,9 @@ public final class VMEditBasicTab extends VMEditBaseTab {
         var item = config.item;
         config.setName(inputName.getText());
         config.setNotes(notes);
-        item.set("memory_mb", inputMemory.getValue(SizeUnit.MB));
+        boolean memoryAuto = memoryAutoEnabled();
+        item.set("memory_auto", memoryAuto);
+        if (!memoryAuto) item.set("memory_mb", inputMemory.getValue(SizeUnit.MB));
         item.set("cpu_count", inputCpu.getValue());
         item.set("swiotlb_mb", inputSwiotlb.getValue(SizeUnit.MB));
         item.set("balloon", swBalloon.isChecked());
@@ -497,6 +574,15 @@ public final class VMEditBasicTab extends VMEditBaseTab {
         item.set("smt", swSmt.isChecked());
         item.set("sandbox", swSandbox.isChecked());
         item.set("hugepages", swHugepages.isChecked());
+        item.set("pci_msi", swPciMsi.isChecked());
+        VirtioTransport transport = chooseVirtioTransport.getSelectedItem();
+        item.set(VirtioTransport.KEY, transport);
+        var mmio = DataItem.newArray();
+        for (int i = 0; i < chipsVirtioMmio.getChildCount(); i++) {
+            var chip = (Chip) chipsVirtioMmio.getChildAt(i);
+            if (chip.isChecked()) mmio.append(DataItem.newString((String) chip.getTag()));
+        }
+        item.set(VirtioTransport.MMIO_KEY, mmio);
         item.set("strace", swDebug.isChecked());
         LendMthpMode lendMthpMode = choosePrepareLendMthp.getSelectedItem();
         item.set(LendMthpMode.KEY, lendMthpMode);

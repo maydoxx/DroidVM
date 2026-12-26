@@ -4,8 +4,6 @@
 package cn.classfun.droidvm.ui.vm;
 
 import static android.widget.Toast.LENGTH_LONG;
-import static cn.classfun.droidvm.lib.Constants.PATH_BUILTIN_INITRD;
-import static cn.classfun.droidvm.lib.Constants.PATH_BUILTIN_KERNEL;
 import static cn.classfun.droidvm.lib.store.enums.Enums.optEnum;
 import static cn.classfun.droidvm.lib.utils.ImageUtils.hasInternalSnapshots;
 import static cn.classfun.droidvm.lib.utils.StringUtils.basename;
@@ -14,6 +12,7 @@ import static cn.classfun.droidvm.lib.utils.StringUtils.pathJoin;
 import static cn.classfun.droidvm.lib.utils.ThreadUtils.runOnPool;
 import static cn.classfun.droidvm.ui.main.settings.MainSettingsFragment.isAutoConsoleEnabled;
 import static cn.classfun.droidvm.ui.main.settings.MainSettingsFragment.isClearLogsBeforeStartEnabled;
+import static cn.classfun.droidvm.ui.main.settings.MainSettingsFragment.isHugepageAutoReserveEnabled;
 
 import android.content.Context;
 import android.content.Intent;
@@ -31,11 +30,10 @@ import androidx.fragment.app.FragmentActivity;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 
 import org.json.JSONArray;
+import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -45,11 +43,15 @@ import java.util.function.Consumer;
 
 import cn.classfun.droidvm.R;
 import cn.classfun.droidvm.lib.daemon.DaemonConnection;
+import cn.classfun.droidvm.lib.daemon.HostPreferencesClient;
+import cn.classfun.droidvm.lib.daemon.VmConfigClient;
 import cn.classfun.droidvm.lib.store.base.DataItem;
+import cn.classfun.droidvm.lib.store.disk.DiskConfig;
 import cn.classfun.droidvm.lib.store.disk.DiskStore;
 import cn.classfun.droidvm.lib.store.vm.BootConfig;
 import cn.classfun.droidvm.lib.utils.ImageUtils;
 import cn.classfun.droidvm.ui.disk.action.BackingChainLinker;
+import cn.classfun.droidvm.ui.disk.action.DiskDependencyUpdater;
 import cn.classfun.droidvm.ui.disk.tree.DiskTree;
 import cn.classfun.droidvm.lib.store.vm.LendMthpMode;
 import cn.classfun.droidvm.lib.store.vm.VMBackend;
@@ -59,6 +61,7 @@ import cn.classfun.droidvm.ui.hugepage.HugePageActivity;
 import cn.classfun.droidvm.ui.main.settings.KernelModuleDialog;
 import cn.classfun.droidvm.lib.store.vm.VMConfig;
 import cn.classfun.droidvm.lib.store.vm.VMStore;
+import cn.classfun.droidvm.lib.store.vm.VpuConfig;
 import cn.classfun.droidvm.lib.ui.DialogTouch;
 import cn.classfun.droidvm.lib.ui.UIContext;
 import cn.classfun.droidvm.ui.disk.create.DiskCompress;
@@ -89,9 +92,22 @@ public final class VMActions {
         @NonNull AtomicBoolean wantOpenConsole,
         @Nullable ConvertLauncher convertLauncher
     ) {
-        // Pre-start guards, in order: internal snapshots (crosvm refuses the disk), a base
-        // image attached writable (writing would corrupt its overlays - any backend), a disk a
-        // running VM already holds, compressed clusters (crosvm boots to I/O errors), a guest
+        runOnPool(() -> {
+            try {
+                var selected = new VMConfig(config.toJson());
+                var client = new VmConfigClient(request -> DaemonConnection.getInstance().request(request));
+                var startSession = VmStartSession.open(client, selected);
+                mainHandler.post(() -> runStartGuards(startSession, selected, mainHandler, ui, wantOpenConsole, convertLauncher));
+            } catch (Exception e) { showError(mainHandler, ui, e.getMessage()); }
+        });
+    }
+
+    private static void runStartGuards(VmStartSession startSession, VMConfig config, Handler mainHandler,
+        UIContext ui, AtomicBoolean wantOpenConsole, ConvertLauncher convertLauncher) {
+        // Pre-start guards, in order: a disk file the registry has never seen (droidvmd starts
+        // registered disks only), internal snapshots (crosvm refuses the disk), a base
+        // image attached writable (writing would corrupt its overlays - any backend), a disk
+        // another VM also attaches, compressed clusters (crosvm boots to I/O errors), a guest
         // that cannot work with its memory lent, a host kernel module this configuration needs
         // but nobody loaded, a LEND mode this kernel's resource manager will not accept, and a
         // huge-page reserve too small to back this VM. Each prompts with its fix and chains to
@@ -102,16 +118,83 @@ public final class VMActions {
         // so everything downstream uses what it passes on rather than `config`. The
         // protected-guest guard comes before the module one deliberately: pseudo-unprotected
         // RAM needs gunyah_host_share, and choosing it here has to be checked for that.
-        guardSnapshotDisks(config, mainHandler, ui, convertLauncher,
-            () -> guardLockedParents(config, mainHandler, ui,
-                () -> guardSharedRunning(config, mainHandler, ui,
-                    started -> guardCompressedDisks(started, mainHandler, ui, convertLauncher,
-                        () -> guardProtectedGuest(started, mainHandler, ui,
-                            chosen -> guardKernelModules(chosen, mainHandler, ui,
-                                () -> guardLendMthp(chosen, mainHandler, ui,
-                                    () -> guardHugePagePool(chosen, mainHandler, ui,
-                                        () -> startAfterGuard(chosen, mainHandler, ui,
-                                            wantOpenConsole)))))))));
+        guardRegisteredDisks(config, mainHandler, ui,
+            () -> guardSnapshotDisks(config, mainHandler, ui, convertLauncher,
+                () -> guardLockedParents(startSession, config, mainHandler, ui,
+                    () -> guardSharedDisks(config, mainHandler, ui,
+                        started -> guardCompressedDisks(started, mainHandler, ui, convertLauncher,
+                            () -> guardProtectedGuest(started, mainHandler, ui,
+                                chosen -> guardKernelModules(chosen, mainHandler, ui,
+                                    () -> guardLendMthp(startSession, chosen, mainHandler, ui,
+                                        () -> guardHugePagePool(chosen, mainHandler, ui,
+                                            () -> startAfterGuard(startSession, chosen, mainHandler, ui,
+                                                wantOpenConsole))))))))));
+    }
+
+    /**
+     * Pre-start check: droidvmd starts only disks registered in Disks with a valid backing chain
+     * (validate_disk_start), while master attached any file path - so a VM carried over from it
+     * can name an image the registry has never seen, and its start would be refused. Offer to
+     * register those files in place, the way "Import existing file" does, and start; the
+     * locked-parent guard further down links registered backing files from the images' headers.
+     * Nobody to ask means the start goes ahead and the daemon refuses it, naming the path.
+     */
+    private static void guardRegisteredDisks(
+        @NonNull VMConfig config,
+        @NonNull Handler mainHandler,
+        @NonNull UIContext ui,
+        @NonNull Runnable proceed
+    ) {
+        if (!ui.isAlive()) {
+            proceed.run();
+            return;
+        }
+        var appContext = ui.getContext().getApplicationContext();
+        runOnPool(() -> {
+            var unregistered = new ArrayList<String>();
+            try {
+                var diskStore = DiskStore.loadForPlanning(appContext);
+                for (var path : VmDiskSharing.attachedPaths(config, false))
+                    if (diskStore.findByPath(path) == null) unregistered.add(path);
+            } catch (Exception e) {
+                Log.w(TAG, "disk registration check failed", e);
+                showError(mainHandler, ui, e.getMessage());
+                return;
+            }
+            if (unregistered.isEmpty()) {
+                mainHandler.post(proceed);
+                return;
+            }
+            mainHandler.post(() -> {
+                if (!ui.isAlive()) return;
+                var ctx = ui.getContext();
+                var files = new StringBuilder();
+                for (var p : unregistered) files.append("\n- ").append(p);
+                new MaterialAlertDialogBuilder(ctx)
+                    .setTitle(R.string.vm_unregistered_disk_title)
+                    .setMessage(ctx.getString(R.string.vm_unregistered_disk_message, files))
+                    .setPositiveButton(R.string.vm_unregistered_disk_register_start, (d, w) ->
+                        runOnPool(() -> {
+                            try {
+                                for (var path : unregistered) registerDiskFile(appContext, path);
+                                mainHandler.post(proceed);
+                            } catch (Exception e) {
+                                Log.w(TAG, "disk registration failed", e);
+                                showError(mainHandler, ui, e.getMessage());
+                            }
+                        }))
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .show();
+            });
+        });
+    }
+
+    /** Registers an existing image file in Disks, as "Import existing file" does. */
+    private static void registerDiskFile(@NonNull Context context, @NonNull String path) throws Exception {
+        var disk = new DiskConfig();
+        disk.setName(basename(path));
+        disk.item.set("folder", dirname(path));
+        DiskStore.register(context, disk);
     }
 
     /**
@@ -130,6 +213,7 @@ public final class VMActions {
      * start is a worse answer than the failure it would avoid.</p>
      */
     private static void guardLendMthp(
+        VmStartSession startSession,
         @NonNull VMConfig config,
         @NonNull Handler mainHandler,
         @NonNull UIContext ui,
@@ -148,11 +232,12 @@ public final class VMActions {
                 mainHandler.post(proceed);
                 return;
             }
-            mainHandler.post(() -> promptLendMthp(config, appContext, mainHandler, ui, proceed));
+            mainHandler.post(() -> promptLendMthp(startSession, config, appContext, mainHandler, ui, proceed));
         });
     }
 
     private static void promptLendMthp(
+        VmStartSession startSession,
         @NonNull VMConfig config,
         @NonNull Context appContext,
         @NonNull Handler mainHandler,
@@ -169,8 +254,11 @@ public final class VMActions {
             .setMessage(R.string.vm_lend_mthp_refused_message)
             .setPositiveButton(R.string.vm_lend_mthp_refused_fix, (d, w) ->
                 runOnPool(() -> {
-                    applySingleLendMthp(appContext, config);
-                    mainHandler.post(proceed);
+                    try {
+                        applySingleLendMthp(appContext, config);
+                        startSession.savedField(config, LendMthpMode.KEY);
+                        mainHandler.post(proceed);
+                    } catch (Exception e) { showError(mainHandler, ui, e.getMessage()); }
                 }))
             .setNeutralButton(R.string.vm_lend_mthp_refused_start_anyway, (d, w) -> proceed.run())
             .setNegativeButton(android.R.string.cancel, null)
@@ -188,21 +276,9 @@ public final class VMActions {
     private static void applySingleLendMthp(
         @NonNull Context context,
         @NonNull VMConfig config
-    ) {
-        config.item.set(LendMthpMode.KEY, LendMthpMode.SINGLE);
-        try {
-            var store = new VMStore();
-            if (store.load(context)) {
-                var stored = store.findById(config.getId());
-                if (stored != null) {
-                    stored.item.set(LendMthpMode.KEY, LendMthpMode.SINGLE);
-                    store.save(context);
-                }
-            }
-        } catch (Exception e) {
-            // The start still gets the corrected config; only the remembering failed.
-            Log.w(TAG, "failed to persist the LEND mode correction", e);
-        }
+    ) throws Exception {
+        VMStore.updatePersistedField(context, config, LendMthpMode.KEY,
+            changed -> changed.item.set(LendMthpMode.KEY, LendMthpMode.SINGLE));
     }
 
     /**
@@ -357,7 +433,9 @@ public final class VMActions {
      * module is a decision of its own, made in the Kernel Module page, which is why the offer is
      * to go there rather than to fix it from this dialog. Starting anyway is a real answer too -
      * a missing module costs the feature that wanted it, and does not corrupt anything - so it
-     * is what the countdown settles on for a start nobody is watching.
+     * is what the countdown settles on for a start nobody is watching. The exception is a module
+     * the start cannot get past at all ({@link KernelModulePreflight.Missing#blocksStart}): then
+     * there is no countdown, because the answer it would give is a start that is certain to fail.
      */
     private static void guardKernelModules(
         @NonNull VMConfig config,
@@ -395,17 +473,23 @@ public final class VMActions {
         }
         var ctx = ui.getContext();
         var lines = new StringBuilder();
-        for (var m : missing)
+        boolean blocks = false;
+        for (var m : missing) {
             lines.append("\n- ").append(m.display).append(": ").append(ctx.getString(m.reason));
+            blocks |= m.blocksStart;
+        }
+        var message = ctx.getString(blocks ? R.string.vm_kernel_module_message_blocking
+            : R.string.vm_kernel_module_message, lines.toString());
         var dialog = new MaterialAlertDialogBuilder(ctx)
             .setTitle(R.string.vm_kernel_module_title)
-            .setMessage(ctx.getString(R.string.vm_kernel_module_message, lines.toString()))
+            .setMessage(message)
             .setNeutralButton(R.string.vm_kernel_module_start_anyway, (d, w) -> proceed.run())
             .setPositiveButton(R.string.vm_kernel_module_manage, (d, w) -> showKernelModules(ctx))
             .setNegativeButton(android.R.string.cancel, null)
             .create();
         dialog.show();
-        guardCountdown(ctx, dialog, R.string.vm_kernel_module_start_countdown, proceed);
+        if (!blocks)
+            guardCountdown(ctx, dialog, R.string.vm_kernel_module_start_countdown, proceed);
     }
 
     /**
@@ -431,9 +515,9 @@ public final class VMActions {
      * it outright. The pool refills a couple of seconds after a VM exits, so the usual cause is
      * simply starting again too soon, and the usual fix is to wait a moment and retry.
      *
-     * <p>Foreground starts ask rather than wait: someone is looking at the screen, and they may
-     * well know something we do not (a smaller VM about to be shut down, a deliberate
-     * experiment). Background starts wait instead -- see {@code PoolPreflight.waitForPool}.
+     * <p>Resizable pools are prepared by the daemon after the start is committed. Checking
+     * them here would warn on every start after the last VM released the target to zero.
+     * Older modules still use this prompt; they cannot grow their target at runtime.
      */
     private static void guardHugePagePool(
         @NonNull VMConfig config,
@@ -442,16 +526,41 @@ public final class VMActions {
         @NonNull Runnable proceed
     ) {
         runOnPool(() -> {
+            // Only a VM drawing on the Gunyah pool has anything to check. For any other the
+            // shared preferences are irrelevant, so they must not be able to block its start.
+            if (!PoolPreflight.appliesTo(config.item)) {
+                mainHandler.post(proceed);
+                return;
+            }
+            // The preference only decides whether to warn about a short reserve; the daemon
+            // reads its own copy at admission. So an unreadable or unconfirmed shared store falls
+            // back to the local mirror instead of refusing the start over a warning.
+            boolean autoReserve = isHugepageAutoReserveEnabled(ui.getContext());
+            try {
+                var preferences = HostPreferencesClient.getInstance().synchronizeLegacy();
+                if (preferences.writable) autoReserve = preferences.value(HostPreferencesClient.AUTO_RESERVE);
+                else Log.w(TAG, "shared host preferences unconfirmed; using the local auto-reserve setting");
+            } catch (HostPreferencesClient.Blocked error) {
+                if (!error.unsupported) Log.w(TAG, "shared host preferences blocked; using the local auto-reserve setting", error);
+            } catch (Exception error) {
+                Log.w(TAG, "cannot read shared host preferences; using the local auto-reserve setting", error);
+            }
+            // With automatic sizing off the daemon leaves the reserve alone: warn when it is short.
+            if (autoReserve && PoolPreflight.canResize(config.item)) {
+                mainHandler.post(proceed);
+                return;
+            }
             var status = PoolPreflight.check(config.item);
             if (status.isEnough()) {
                 mainHandler.post(proceed);
                 return;
             }
-            mainHandler.post(() -> promptHugePageShort(ui, status, proceed));
+            mainHandler.post(() -> promptHugePageShort(config, ui, status, proceed));
         });
     }
 
     private static void promptHugePageShort(
+        @NonNull VMConfig config,
         @NonNull UIContext ui,
         @NonNull PoolPreflight.Status status,
         @NonNull Runnable proceed
@@ -462,10 +571,19 @@ public final class VMActions {
             return;
         }
         var ctx = ui.getContext();
+        var message = new StringBuilder(ctx.getString(R.string.vm_hugepage_short_message,
+            status.availMb(), status.neededMb(), status.shortMb()));
+        // Name the media guest pool when it is part of what is being asked for. Everything else
+        // in the figure is the VM's memory and its renderer pool, which the user set on purpose
+        // and can see; the video pool is a side effect of a switch on another tab. The host pool
+        // is deliberately not named: it is consume_system_mem and already inside the memory size.
+        long mediaGuestMb = VpuConfig.bootMediaGuestMb(config.item);
+        if (mediaGuestMb > 0)
+            message.append("\n\n").append(
+                ctx.getString(R.string.vm_hugepage_short_media_guest, mediaGuestMb));
         new MaterialAlertDialogBuilder(ctx)
             .setTitle(R.string.vm_hugepage_short_title)
-            .setMessage(ctx.getString(R.string.vm_hugepage_short_message,
-                status.availMb(), status.neededMb(), status.shortMb()))
+            .setMessage(message.toString())
             .setPositiveButton(R.string.vm_hugepage_short_settings, (d, w) ->
                 ctx.startActivity(new Intent(ctx, HugePageActivity.class)))
             .setNeutralButton(R.string.vm_hugepage_short_start_anyway, (d, w) -> proceed.run())
@@ -474,6 +592,7 @@ public final class VMActions {
     }
 
     private static void startAfterGuard(
+        VmStartSession startSession,
         @NonNull VMConfig config,
         @NonNull Handler mainHandler,
         @NonNull UIContext ui,
@@ -485,26 +604,31 @@ public final class VMActions {
             BootMenuDialog.show(
                 ui.getContext(), config,
                 (bootEntry, remember, selected, builtinCmdline, pseudoUnprotected) -> {
-                    var startEntry = remember
-                        ? rememberChoice(ui.getContext(), config, bootEntry,
-                            selected, builtinCmdline)
-                        : bootEntry;
-                    if (!pseudoUnprotected) {
-                        doCreateAndStart(config, mainHandler, ui, wantOpenConsole, startEntry);
-                        return;
-                    }
-                    // The module guard ran before the menu, on a mode this start no longer
-                    // uses: pseudo-unprotected RAM is SHARE'd through gunyah_host_share, so
-                    // ask that question again against what is actually about to start.
-                    var session = pseudoUnprotectedSession(config);
-                    guardKernelModules(session, mainHandler, ui, () -> doCreateAndStart(
-                        session, mainHandler, ui, wantOpenConsole, startEntry));
+                    var appContext = ui.getContext().getApplicationContext();
+                    runOnPool(() -> {
+                        try {
+                            var startEntry = remember
+                                ? rememberChoice(appContext, config, bootEntry, selected, builtinCmdline)
+                                : bootEntry;
+                            if (remember) startSession.savedField(config, "boot");
+                            mainHandler.post(() -> {
+                                if (!pseudoUnprotected) {
+                                    doCreateAndStart(startSession, config, mainHandler, ui, wantOpenConsole, startEntry);
+                                    return;
+                                }
+                                // Recheck the module required by this session's protection mode.
+                                var session = pseudoUnprotectedSession(config);
+                                guardKernelModules(session, mainHandler, ui, () -> doCreateAndStart(
+                                    startSession, session, mainHandler, ui, wantOpenConsole, startEntry));
+                            });
+                        } catch (Exception e) { showError(mainHandler, ui, e.getMessage()); }
+                    });
                 },
                 () -> { /* cancelled: do not start */ }
             );
             return;
         }
-        doCreateAndStart(config, mainHandler, ui, wantOpenConsole, null);
+        doCreateAndStart(startSession, config, mainHandler, ui, wantOpenConsole, null);
     }
 
     /**
@@ -515,6 +639,7 @@ public final class VMActions {
      * created elsewhere), which is why the disk editor's forced-readonly alone isn't enough.
      */
     private static void guardLockedParents(
+        VmStartSession startSession,
         @NonNull VMConfig config,
         @NonNull Handler mainHandler,
         @NonNull UIContext ui,
@@ -530,18 +655,20 @@ public final class VMActions {
             // the overlay tree (or images rebased outside the app) lock correctly from here on.
             // Cheap and unambiguous at this point: a chain whose members are all present is
             // exactly the case where linking is right, and a broken one can't boot anyway.
-            BackingChainLinker.repairAllBlocking(appContext, qcow2DiskPaths(config));
             var lockedPaths = new ArrayList<String>();
             try {
-                var diskStore = new DiskStore();
-                diskStore.load(appContext);
-                for (var path : VmDiskSharing.attachedPaths(config, true)) {
+                BackingChainLinker.repairAllBlocking(appContext, qcow2DiskPaths(config));
+                var diskStore = DiskStore.loadForPlanning(appContext);
+                // Every slot not flagged read-only, as droidvmd's start check counts them.
+                for (var path : VmDiskSharing.unflaggedPaths(config)) {
                     var registered = diskStore.findByPath(path);
                     if (registered != null && diskStore.hasChildren(registered.getId()))
                         lockedPaths.add(path);
                 }
             } catch (Exception e) {
                 Log.w(TAG, "locked-parent check failed", e);
+                showError(mainHandler, ui, e.getMessage());
+                return;
             }
             if (lockedPaths.isEmpty()) {
                 mainHandler.post(proceed);
@@ -557,8 +684,11 @@ public final class VMActions {
                     .setMessage(ctx.getString(R.string.vm_locked_disk_message, files))
                     .setPositiveButton(R.string.vm_locked_disk_readonly_start, (d, w) ->
                         runOnPool(() -> {
-                            applyReadonly(appContext, config, lockedPaths);
-                            mainHandler.post(proceed);
+                            try {
+                                applyReadonly(appContext, config, lockedPaths);
+                                startSession.savedField(config, "disks");
+                                mainHandler.post(proceed);
+                            } catch (Exception e) { showError(mainHandler, ui, e.getMessage()); }
                         }))
                     .setNegativeButton(android.R.string.cancel, null)
                     .show();
@@ -567,18 +697,17 @@ public final class VMActions {
     }
 
     /**
-     * Pre-start check: another VM may attach the same disk file, and while that VM is running
-     * both would have it open - two writers corrupt the image, and a reader under a writer sees
-     * it change underneath. Sharing on its own is fine, so this asks the daemon instead: with
-     * every other VM on the disk stopped, the start proceeds writable and untouched; with any of
-     * them anything else (starting, running, suspended, stopping, rebooting) the start is
-     * offered read-only for those disks.
+     * Pre-start check: another VM attaches the same disk file. Two writers corrupt the image and
+     * a reader under a writer sees it change underneath, so droidvmd starts a disk that more than
+     * one saved slot names only read-only - whatever the other VMs' run state, since it counts
+     * the saved inventory (validate_disk_start). A writable start would just be refused; offer
+     * this start read-only for those disks instead.
      *
      * <p>That flip lasts one boot: the copy handed to {@code proceed} is what the daemon is
      * given, and the stored config keeps its writable slots, so the next start decides again
      * from what the user saved.
      */
-    private static void guardSharedRunning(
+    private static void guardSharedDisks(
         @NonNull VMConfig config,
         @NonNull Handler mainHandler,
         @NonNull UIContext ui,
@@ -586,38 +715,24 @@ public final class VMActions {
     ) {
         var appContext = ui.getContext().getApplicationContext();
         runOnPool(() -> {
-            var held = new LinkedHashMap<String, List<String>>();
+            final Map<String, List<String>> held;
             try {
-                var vmStore = new VMStore();
-                if (vmStore.load(appContext)) {
-                    var sharers = VmDiskSharing.sharersOf(vmStore, config.getId(),
-                        VmDiskSharing.attachedPaths(config, true));
-                    if (!sharers.isEmpty()) {
-                        var names = new LinkedHashSet<String>();
-                        for (var vms : sharers.values()) names.addAll(vms);
-                        // Blocking daemon query; a daemon that cannot be reached has no VM
-                        // running either, so it reads as "nobody holds these".
-                        var running = new HashSet<>(VmRunningQuery.inUseAmong(names));
-                        for (var entry : sharers.entrySet()) {
-                            var holders = new ArrayList<String>();
-                            for (var name : entry.getValue())
-                                if (running.contains(name)) holders.add(name);
-                            if (!holders.isEmpty()) held.put(entry.getKey(), holders);
-                        }
-                    }
-                }
+                var vmStore = DiskDependencyUpdater.loadForPlanning(appContext);
+                held = VmDiskSharing.sharersOf(vmStore, config.getId(), VmDiskSharing.unflaggedPaths(config));
             } catch (Exception e) {
                 Log.w(TAG, "shared-disk check failed", e);
+                showError(mainHandler, ui, e.getMessage());
+                return;
             }
             if (held.isEmpty()) {
                 mainHandler.post(() -> proceed.accept(config));
                 return;
             }
-            mainHandler.post(() -> promptSharedRunning(config, ui, held, proceed));
+            mainHandler.post(() -> promptSharedDisks(config, ui, held, proceed));
         });
     }
 
-    private static void promptSharedRunning(
+    private static void promptSharedDisks(
         @NonNull VMConfig config,
         @NonNull UIContext ui,
         @NonNull Map<String, List<String>> held,
@@ -681,20 +796,8 @@ public final class VMActions {
         @NonNull Context context,
         @NonNull VMConfig config,
         @NonNull List<String> paths
-    ) {
-        setReadonlyOnDisks(config, paths);
-        try {
-            var store = new VMStore();
-            if (store.load(store, context)) {
-                var stored = store.findById(config.getId());
-                if (stored != null) {
-                    setReadonlyOnDisks(stored, paths);
-                    store.save(context);
-                }
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "Failed to persist read-only flip", e);
-        }
+    ) throws Exception {
+        VMStore.updatePersistedField(context, config, "disks", changed -> setReadonlyOnDisks(changed, paths));
     }
 
     private static void setReadonlyOnDisks(@NonNull VMConfig config, @NonNull List<String> paths) {
@@ -761,7 +864,7 @@ public final class VMActions {
             .setTitle(R.string.vm_snapshot_disk_title)
             .setMessage(ctx.getString(R.string.vm_snapshot_disk_message, files.toString()))
             .setPositiveButton(R.string.vm_snapshot_disk_flatten,
-                (d, w) -> convertNext(ctx, convertLauncher, snapshotted, 0, proceed))
+                (d, w) -> convertNext(ctx, convertLauncher, snapshotted, 0, true, proceed))
             .setNegativeButton(android.R.string.cancel, null)
             .show();
     }
@@ -852,7 +955,7 @@ public final class VMActions {
             .setTitle(R.string.vm_compressed_disk_title)
             .setMessage(ctx.getString(R.string.vm_compressed_disk_message, files.toString()))
             .setPositiveButton(R.string.vm_compressed_disk_convert,
-                (d, w) -> convertNext(ctx, convertLauncher, compressed, 0, proceed))
+                (d, w) -> convertNext(ctx, convertLauncher, compressed, 0, false, proceed))
             .setNeutralButton(R.string.vm_compressed_disk_start_anyway, (d, w) -> proceed.run())
             .setNegativeButton(android.R.string.cancel, null)
             .create();
@@ -866,6 +969,7 @@ public final class VMActions {
         @NonNull ConvertLauncher convertLauncher,
         @NonNull JSONArray compressed,
         int i,
+        boolean dropSnapshots,
         @NonNull Runnable proceed
     ) {
         if (i >= compressed.length()) {
@@ -874,12 +978,35 @@ public final class VMActions {
         }
         var path = compressed.optString(i, "");
         if (path.isEmpty()) {
-            convertNext(ctx, convertLauncher, compressed, i + 1, proceed);
+            convertNext(ctx, convertLauncher, compressed, i + 1, dropSnapshots, proceed);
             return;
         }
-        var intent = DiskOperationActivity.optimizeForResultIntent(ctx, path, basename(path));
-        convertLauncher.launch(intent,
-            () -> convertNext(ctx, convertLauncher, compressed, i + 1, proceed));
+        // The daemon rewrites registered disks under its file leases; there is no
+        // path-only fallback, and an unregistered disk cannot start anyway.
+        var main = new Handler(android.os.Looper.getMainLooper());
+        runOnPool(() -> {
+            var disk = DiskStore.loadForPlanning(ctx).findByPath(path);
+            main.post(() -> {
+                if (ctx instanceof android.app.Activity && ((android.app.Activity) ctx).isFinishing()) return;
+                if (disk == null) {
+                    Toast.makeText(ctx, ctx.getString(R.string.disk_operation_unregistered, basename(path)), LENGTH_LONG).show();
+                    return;
+                }
+                final Intent intent;
+                try {
+                    // No compress: convert rewrites uncompressed and keeps an overlay's backing.
+                    var task = new JSONObject().put("action", "convert");
+                    if (dropSnapshots) task.put("drop_snapshots", true);
+                    intent = DiskOperationActivity.createIntent(ctx, disk.getId(), task);
+                } catch (Exception e) {
+                    Log.e(TAG, "Failed to build convert task", e);
+                    return;
+                }
+                intent.putExtra(DiskOperationActivity.EXTRA_AUTOFINISH, true);
+                convertLauncher.launch(intent,
+                    () -> convertNext(ctx, convertLauncher, compressed, i + 1, dropSnapshots, proceed));
+            });
+        });
     }
 
     /** Absolute paths of the VM's qcow2 disks (the ones crosvm reads as blocks). */
@@ -930,17 +1057,10 @@ public final class VMActions {
         @Nullable String bootEntry,
         @Nullable BootConfig.ImageEntry selected,
         @Nullable String builtinCmdline
-    ) {
+    ) throws Exception {
         boolean builtin = BootConfig.BUILTIN_ENTRY_KEY.equals(bootEntry);
-        applyChoice(BootConfig.of(config), builtin, selected, builtinCmdline);
-        var store = new VMStore();
-        if (store.load(context)) {
-            var stored = store.findById(config.getId());
-            if (stored != null) {
-                applyChoice(BootConfig.of(stored), builtin, selected, builtinCmdline);
-                store.save(context);
-            }
-        }
+        VMStore.updatePersistedField(context, config, "boot",
+            changed -> applyChoice(BootConfig.of(changed), builtin, selected, builtinCmdline));
         // built-in now boots as a plain manual config -- no one-shot override
         return builtin ? null : bootEntry;
     }
@@ -956,26 +1076,45 @@ public final class VMActions {
             return;
         }
         boot.setLinuxSource(BootConfig.LinuxSource.MANUAL);
-        boot.setKernel(PATH_BUILTIN_KERNEL);
-        boot.setInitrd(PATH_BUILTIN_INITRD);
+        boot.setKernel(cn.classfun.droidvm.lib.Constants.getBuiltinKernelPath());
+        boot.setInitrd(cn.classfun.droidvm.lib.Constants.getBuiltinInitrdPath());
         boot.setCmdline(builtinCmdline != null && !builtinCmdline.isEmpty()
             ? builtinCmdline : BootConfig.DEFAULT_MANUAL_CMDLINE);
     }
 
     private static void doCreateAndStart(
+        VmStartSession startSession,
         @NonNull VMConfig config,
         @NonNull Handler mainHandler,
         @NonNull UIContext ui,
         @NonNull AtomicBoolean wantOpenConsole,
         @Nullable String bootEntry
     ) {
-        // migrated / decoupled NICs may have a static lease enabled but no
-        // offset yet; assign a conflict-free one (and persist it) before the
-        // config is pushed to the daemon, which never allocates offsets itself
-        NicLeaseAllocator.resolveAndPersist(config, ui.getContext());
+        var appContext = ui.getContext().getApplicationContext();
+        runOnPool(() -> {
+            try {
+                NicLeaseAllocator.resolveAndPersist(config, appContext);
+                startSession.savedField(config, "networks");
+                if (startSession.start(config, bootEntry, isClearLogsBeforeStartEnabled(appContext))) {
+                    if (isAutoConsoleEnabled(appContext)) wantOpenConsole.set(true);
+                    return;
+                }
+                final Boolean clearLogs = HostPreferencesClient.getInstance().supported()
+                    ? null : isClearLogsBeforeStartEnabled(appContext);
+                mainHandler.post(() -> pushAndStart(config, mainHandler, ui, wantOpenConsole, bootEntry, clearLogs));
+            } catch (Exception e) { showError(mainHandler, ui, e.getMessage()); }
+        });
+    }
+
+    private static void pushAndStart(
+        @NonNull VMConfig config,
+        @NonNull Handler mainHandler,
+        @NonNull UIContext ui,
+        @NonNull AtomicBoolean wantOpenConsole,
+        @Nullable String bootEntry,
+        @Nullable Boolean clearLogs
+    ) {
         var conn = DaemonConnection.getInstance();
-        var createReq = conn.buildRequest("vm_exists");
-        createReq.put("vm_id", config.getId().toString());
         DaemonConnection.OnError err = e ->
             showDaemonError(mainHandler, ui, e);
         DaemonConnection.OnUnsuccessful f = resp ->
@@ -987,7 +1126,7 @@ public final class VMActions {
         DaemonConnection.OnResponse onCreateModify = resp -> conn
             .buildRequest("vm_start")
             .copy(resp, "vm_id")
-            .put("clear_logs_before_start", isClearLogsBeforeStartEnabled(ui.getContext()))
+            .put("clear_logs_before_start", clearLogs)
             .put("boot_entry", bootEntry == null ? "" : bootEntry)
             .onResponse(onStart)
             .onUnsuccessful(f)
@@ -1053,6 +1192,11 @@ public final class VMActions {
         DaemonConnection.getInstance().buildRequest("vm_control")
             .put("vm_id", vmId.toString())
             .put("cmd", cmd)
+            .onResponse(resp -> {
+                // Windows only turns its display back on with the first press.
+                if ("powerbtn".equals(cmd))
+                    showError(mainHandler, ui, ui.getContext().getString(R.string.vm_info_powerbtn_pressed));
+            })
             .onUnsuccessful(f)
             .onError(err)
             .invoke();

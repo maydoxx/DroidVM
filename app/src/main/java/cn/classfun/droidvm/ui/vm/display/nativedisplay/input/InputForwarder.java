@@ -6,7 +6,10 @@ package cn.classfun.droidvm.ui.vm.display.nativedisplay.input;
 import static cn.classfun.droidvm.lib.store.vm.NativeDisplay.KEYBOARD;
 import static cn.classfun.droidvm.lib.store.vm.NativeDisplay.MOUSE;
 import static cn.classfun.droidvm.lib.store.vm.NativeDisplay.MULTITOUCH;
+import static cn.classfun.droidvm.lib.store.vm.NativeDisplay.SENSOR;
+import static cn.classfun.droidvm.lib.store.vm.NativeDisplay.PEN;
 import static cn.classfun.droidvm.lib.store.vm.NativeDisplay.TABLET;
+import static cn.classfun.droidvm.lib.store.vm.NativeDisplay.TRACKPAD;
 import static cn.classfun.droidvm.lib.utils.StringUtils.fmt;
 
 import cn.classfun.droidvm.ui.vm.display.base.InputMode;
@@ -47,10 +50,13 @@ public final class InputForwarder {
 
     private final InputSink sink;
     // Stateful touch encoder (pointer-id -> slot, contact count); single-threaded on the worker.
-    private final EvdevEncoder encoder = new EvdevEncoder();
+    private final EvdevEncoder encoder;
+    // The trackpad's fingers, likewise.
+    private final TrackpadEncoder trackpad;
 
     // Current pointer mode; set from the UI thread, read on the worker. Volatile suffices: a change
-    // just takes effect on the next event. TOUCH -> multi-touch, MOUSE -> relative, TABLET -> single.
+    // just takes effect on the next event. TOUCH -> multi-touch, MOUSE -> relative, TABLET -> single,
+    // TRACKPAD -> the VM's trackpad.
     private volatile InputMode inputMode = InputMode.TOUCH;
     // Mouse-mode gesture state (InputMode.MOUSE); touched only on the worker thread.
     private float mouseLastX, mouseLastY, mouseDownX, mouseDownY;
@@ -73,6 +79,16 @@ public final class InputForwarder {
 
     // Newest pending ACTION_MOVE, coalesced so a fast finger can't outrun the synchronous IPC.
     private final AtomicReference<TouchFrame> pendingMove = new AtomicReference<>();
+    // Newest pending pen move (touching or hovering), coalesced the same way.
+    private final AtomicReference<PenFrame> pendingPenMove = new AtomicReference<>();
+    // The pen leaves range this long after a HOVER_EXIT or an UP unless another of its events
+    // comes first: Android sends HOVER_EXIT just before a stylus touches down and HOVER_ENTER just
+    // after it lifts, and a stylus that cannot hover sends nothing after its UP, so neither event
+    // alone means the pen has gone.
+    private static final long PEN_LEAVE_MS = 60;
+    // Counts the pen events sent, so a scheduled leave can tell whether one came after it; worker
+    // thread only.
+    private int penGeneration;
 
     // Pending-motion slots for the MOUSE/TABLET gesture paths, guarded by motionLock. Each slot
     // has at most one drain task in the worker queue (the *Pending flag); producers on the UI
@@ -84,6 +100,20 @@ public final class InputForwarder {
     private boolean absMovePending;
     private int pendHoverX, pendHoverY;     // hover position, newest wins (guest px)
     private boolean hoverPending;
+
+    private static final class PenFrame {
+        final MotionEvent event;
+        final float scaleX;
+        final float scaleY;
+        final float distanceMax;
+
+        PenFrame(@NonNull MotionEvent event, float scaleX, float scaleY, float distanceMax) {
+            this.event = event;
+            this.scaleX = scaleX;
+            this.scaleY = scaleY;
+            this.distanceMax = distanceMax;
+        }
+    }
 
     private static final class TouchFrame {
         final MotionEvent event;
@@ -97,13 +127,34 @@ public final class InputForwarder {
         }
     }
 
-    public InputForwarder(@NonNull InputSink sink) {
-        this.sink = sink;
+    /** @param trackpadSide the VM trackpad's range on both axes ({@link TrackpadEncoder#sideUnits}) */
+    public InputForwarder(@NonNull InputSink sink, int trackpadSide) {
+        this(sink, trackpadSide, EvdevEncoder.DEFAULT_TOUCH_HOLD_SLOP_PX);
     }
 
-    /** Switches pointer mode at runtime; takes effect on the next touch event. */
+    /**
+     * @param trackpadSide    the VM trackpad's range on both axes ({@link TrackpadEncoder#sideUnits})
+     * @param touchHoldSlopPx touchdown anchor radius in view pixels for multi-touch press-and-hold
+     */
+    public InputForwarder(@NonNull InputSink sink, int trackpadSide, float touchHoldSlopPx) {
+        this.sink = sink;
+        this.encoder = new EvdevEncoder(touchHoldSlopPx);
+        this.trackpad = new TrackpadEncoder(trackpadSide);
+    }
+
+    /**
+     * Switches pointer mode at runtime; takes effect on the next touch event. Fingers resting on
+     * the trackpad when the console leaves it are lifted, or the guest would hold them down.
+     */
     public void setInputMode(@NonNull InputMode mode) {
+        var was = this.inputMode;
         this.inputMode = mode;
+        if (was == InputMode.TRACKPAD && mode != InputMode.TRACKPAD) {
+            submit("trackpadRelease", () -> {
+                byte[] data = trackpad.encodeRelease();
+                if (data != null) sink.write(TRACKPAD, data);
+            });
+        }
     }
 
     /** The guest pointer device the current mode routes host mouse/stylus events to. */
@@ -156,6 +207,14 @@ public final class InputForwarder {
             sink.write(TABLET, EvdevEncoder.encodeAbsMove(xGuest, yGuest));
             sink.write(TABLET, EvdevEncoder.encodeMouseButton(EvdevEncoder.BTN_LEFT, down));
         });
+    }
+
+    /**
+     * A motion-sensor frame (EvdevEncoder.encodeMotion) for the VM's SENSOR channel, where it
+     * overrides the phone's sensors crosvm feeds the guest itself.
+     */
+    public void sendMotion(@NonNull byte[] frame) {
+        submit("motion", () -> sink.write(SENSOR, frame));
     }
 
     /** Host scroll wheel (vertical, horizontal notches) routed to the active pointer device. */
@@ -252,8 +311,8 @@ public final class InputForwarder {
     }
 
     /**
-     * @param scaleX guestWidth / viewWidth
-     * @param scaleY guestHeight / viewHeight
+     * @param scaleX guestWidth / viewWidth (TRACKPAD: the trackpad's units per view pixel)
+     * @param scaleY guestHeight / viewHeight (likewise)
      */
     public void sendTouchEvent(@NonNull MotionEvent event, float scaleX, float scaleY) {
         var copy = MotionEvent.obtainNoHistory(event);
@@ -289,6 +348,12 @@ public final class InputForwarder {
                     if (data != null) sink.write(TABLET, data);
                     break;
                 }
+                case TRACKPAD: {
+                    byte[] data = trackpad.encode(event, scaleX, scaleY);
+                    if (data != null) sink.write(TRACKPAD, data);
+                    scheduleTouchKeepalive();
+                    break;
+                }
                 case TOUCH:
                 default: {
                     byte[] data = encoder.encodeTouch(event, scaleX, scaleY);
@@ -304,11 +369,73 @@ public final class InputForwarder {
         }
     }
 
+    /**
+     * A stylus event (touch, hover or a barrel button) for the screen's pen device, whatever the
+     * input mode: the fingers may drive a mouse, the pen stays a pen. Coordinates as
+     * {@link #sendTouchEvent}'s; [distanceMax] is the stylus' AXIS_DISTANCE maximum (0 if none).
+     */
+    public void sendPenEvent(@NonNull MotionEvent event, float scaleX, float scaleY,
+                             float distanceMax) {
+        var copy = MotionEvent.obtainNoHistory(event);
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_HOVER_MOVE) {
+            var prev = pendingPenMove.getAndSet(new PenFrame(copy, scaleX, scaleY, distanceMax));
+            if (prev != null) {
+                prev.event.recycle();
+            } else {
+                submit("penMove", this::drainPenMove);
+            }
+        } else {
+            submit("penEvent", () -> sendPenNow(copy, scaleX, scaleY, distanceMax));
+        }
+    }
+
+    private void drainPenMove() {
+        var frame = pendingPenMove.getAndSet(null);
+        if (frame == null) return;
+        sendPenNow(frame.event, frame.scaleX, frame.scaleY, frame.distanceMax);
+    }
+
+    private void sendPenNow(@NonNull MotionEvent event, float scaleX, float scaleY,
+                            float distanceMax) {
+        try {
+            penGeneration++;
+            int action = event.getActionMasked();
+            byte[] data = action == MotionEvent.ACTION_CANCEL
+                ? encoder.encodePenLeave()
+                : encoder.encodePen(event, scaleX, scaleY, distanceMax);
+            if (data != null) sink.write(PEN, data);
+            if (action == MotionEvent.ACTION_HOVER_EXIT || action == MotionEvent.ACTION_UP)
+                schedulePenLeave();
+        } catch (Exception e) {
+            Log.e(TAG, "encode/send pen failed", e);
+        } finally {
+            event.recycle();
+        }
+    }
+
+    // Worker thread only.
+    private void schedulePenLeave() {
+        int generation = penGeneration;
+        try {
+            worker.schedule(() -> {
+                if (generation != penGeneration) return;
+                byte[] data = encoder.encodePenLeave();
+                if (data != null) sink.write(PEN, data);
+            }, PEN_LEAVE_MS, TimeUnit.MILLISECONDS);
+        } catch (Exception e) {
+            Log.d(TAG, fmt("pen leave dropped: %s", e.getMessage()));
+        }
+    }
+
     // Worker thread only. One tick in flight at a time; the chain ends itself when the last
-    // contact lifts (encodeTouchKeepalive returns null) or the mode leaves TOUCH, and any touch
-    // event while contacts are down restarts it.
+    // contact lifts (the keepalive encoders return null) or the mode leaves TOUCH and TRACKPAD,
+    // and any touch event while contacts are down restarts it. The trackpad's fingers get the same
+    // ticks: a touchpad scans on while they rest, and a guest times holds by its frames.
     private void scheduleTouchKeepalive() {
-        if (keepaliveScheduled || !encoder.hasTouchContacts()) return;
+        boolean down = inputMode == InputMode.TRACKPAD
+            ? trackpad.hasContacts() : encoder.hasTouchContacts();
+        if (keepaliveScheduled || !down) return;
         keepaliveScheduled = true;
         try {
             worker.schedule(this::touchKeepaliveTick, TOUCH_KEEPALIVE_MS, TimeUnit.MILLISECONDS);
@@ -320,10 +447,16 @@ public final class InputForwarder {
     private void touchKeepaliveTick() {
         keepaliveScheduled = false;
         try {
-            if (inputMode != InputMode.TOUCH) return;
-            byte[] data = encoder.encodeTouchKeepalive();
-            if (data == null) return;
-            sink.write(MULTITOUCH, data);
+            if (inputMode == InputMode.TRACKPAD) {
+                byte[] data = trackpad.encodeKeepalive();
+                if (data == null) return;
+                sink.write(TRACKPAD, data);
+            } else {
+                if (inputMode != InputMode.TOUCH) return;
+                byte[] data = encoder.encodeTouchKeepalive();
+                if (data == null) return;
+                sink.write(MULTITOUCH, data);
+            }
         } catch (Exception e) {
             Log.e(TAG, "touch keepalive failed", e);
         }
@@ -439,5 +572,7 @@ public final class InputForwarder {
         worker.shutdownNow();
         var frame = pendingMove.getAndSet(null);
         if (frame != null) frame.event.recycle();
+        var pen = pendingPenMove.getAndSet(null);
+        if (pen != null) pen.event.recycle();
     }
 }

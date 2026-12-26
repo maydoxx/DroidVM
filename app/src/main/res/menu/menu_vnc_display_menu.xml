@@ -17,13 +17,18 @@
         android:title="@string/vnc_menu_reconnect" />
 
     <item
-        android:id="@+id/menu_project_external"
+        android:id="@+id/menu_external_output"
         android:icon="@drawable/ic_monitor"
-        android:title="@string/vnc_menu_project_external" />
+        android:title="@string/external_output_show" />
 
     <item
         android:id="@+id/menu_external"
         android:icon="@drawable/ic_open_in"
         android:title="@string/vnc_menu_external_app" />
+
+    <item
+        android:id="@+id/menu_usb_passthrough"
+        android:icon="@drawable/ic_usb"
+        android:title="@string/usb_pass_menu" />
 
 </menu>

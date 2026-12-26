@@ -5,6 +5,8 @@ package cn.classfun.droidvm.ui.setup.step;
 
 import static android.widget.Toast.LENGTH_LONG;
 import static android.widget.Toast.LENGTH_SHORT;
+import static cn.classfun.droidvm.lib.utils.StringUtils.pathJoin;
+import static cn.classfun.droidvm.lib.utils.ThreadUtils.runOnPool;
 
 import android.os.Bundle;
 import android.util.Log;
@@ -19,8 +21,17 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
 import java.util.ArrayList;
+import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 
 import cn.classfun.droidvm.R;
+import cn.classfun.droidvm.lib.daemon.DaemonConnection;
+import cn.classfun.droidvm.lib.daemon.NetworkConfigClient;
+import cn.classfun.droidvm.lib.run.ExecutionMode;
+import cn.classfun.droidvm.lib.run.shizuku.ShizukuManager;
+import cn.classfun.droidvm.lib.store.base.NetworkConfigOwnership;
 import cn.classfun.droidvm.lib.network.IPv4Network;
 import cn.classfun.droidvm.lib.network.IPv6Network;
 import cn.classfun.droidvm.lib.store.network.BridgeType;
@@ -54,6 +65,8 @@ public final class NetworkStepFragment extends BaseStepFragment {
     private final NetworkStore store = new NetworkStore();
     private boolean storeLoaded = false;
     private boolean created = false;
+    private boolean saving = false;
+    private boolean reloadRequired = false;
     private RadioGroup rgPreset;
     private TextView tvInfo;
     /**
@@ -71,10 +84,28 @@ public final class NetworkStepFragment extends BaseStepFragment {
     @NonNull
     private NetworkStore store() {
         if (!storeLoaded) {
-            store.load(activity.getApplicationContext());
+            if (ExecutionMode.isAdbMode()) {
+                loadAdbNetworkStore(store);
+            } else {
+                store.load(activity.getApplicationContext());
+            }
             storeLoaded = true;
         }
         return store;
+    }
+
+    private static void loadAdbNetworkStore(@NonNull NetworkStore target) {
+        try {
+            var service = ShizukuManager.isGranted() ? ShizukuManager.ensureService() : null;
+            if (service == null) return;
+            var path = pathJoin(ExecutionMode.filesDirFor(ExecutionMode.ADB), "networks.json");
+            var raw = service.readFile(path);
+            if (raw != null && raw.length > 0) {
+                target.load(new org.json.JSONObject(new String(raw, java.nio.charset.StandardCharsets.UTF_8)));
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed to read ADB networks.json", t);
+        }
     }
 
     /**
@@ -108,6 +139,9 @@ public final class NetworkStepFragment extends BaseStepFragment {
             NetworkPresets.collectStoreNetworks(store(), null, used4, used6);
             cidrPair = NetworkPresets.pickFreeCidrPair(used4, used6);
         }
+        if (ExecutionMode.isAdbMode()) {
+            rgPreset.check(R.id.rb_net_gvisor);
+        }
         rgPreset.setOnCheckedChangeListener((g, id) -> updateInfo());
         updateInfo();
         activity.showFab(R.drawable.ic_arrow_forward, this::onNext);
@@ -139,6 +173,11 @@ public final class NetworkStepFragment extends BaseStepFragment {
     }
 
     private void onNext() {
+        if (saving || created) return;
+        if (reloadRequired) {
+            Toast.makeText(activity, "Reload network state before trying again", LENGTH_LONG).show();
+            return;
+        }
         int checkedId = rgPreset.getCheckedRadioButtonId();
         NetworkConfig config;
         if (checkedId == R.id.rb_net_wifi) {
@@ -158,16 +197,71 @@ public final class NetworkStepFragment extends BaseStepFragment {
             Toast.makeText(activity, e.getMessage(), LENGTH_LONG).show();
             return;
         }
-        store().add(config);
-        store().save(activity);
-        // Normally the daemon is not up yet and reads this out of networks.json when it starts;
-        // when it is already running, it has to be told, or it cannot resolve the network for
-        // the first VM that uses it.
-        NetworkActions.syncToDaemon(config);
-        created = true;
-        Toast.makeText(activity,
-            getString(R.string.setup_network_created, config.getName()),
-            LENGTH_SHORT).show();
-        activity.onStepCompleted();
+        saving = true;
+        var context = activity.getApplicationContext();
+        runOnPool(() -> {
+            NetworkConfigClient.EditSession session = null;
+            try {
+                if (ExecutionMode.isAdbMode()) {
+                    var service = ShizukuManager.ensureService();
+                    if (service == null) throw new IOException("Shizuku service is not connected");
+                    var filesDir = ExecutionMode.filesDirFor(ExecutionMode.ADB);
+                    var gatePath = pathJoin(filesDir, NetworkConfigOwnership.FILE_NAME);
+                    boolean owned = service.fileExists(gatePath) && service.fileLength(gatePath) > 0;
+                    if (owned) {
+                        var client = new NetworkConfigClient(request -> DaemonConnection.getInstance().request(request));
+                        if (!client.supported()) throw new IOException("Native network service is required");
+                        session = client.create(config.getId().toString());
+                        session.save(config.toJson());
+                    } else {
+                        var fresh = new NetworkStore();
+                        loadAdbNetworkStore(fresh);
+                        if (!fresh.isEmpty()) throw new IOException("Networks changed; reopen setup");
+                        fresh.add(config);
+                        var bytes = fresh.toJson().toString(2).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                        if (!service.writeFile(pathJoin(filesDir, "networks.json"), bytes, 0600)) {
+                            throw new IOException("Cannot save preset network");
+                        }
+                        NetworkActions.syncToDaemon(config);
+                    }
+                } else {
+                    var gate = new File(context.getFilesDir(), NetworkConfigOwnership.FILE_NAME).toPath();
+                    boolean owned = !Files.notExists(gate, LinkOption.NOFOLLOW_LINKS) && Files.size(gate) != 0;
+                    if (owned) {
+                        var client = new NetworkConfigClient(request -> DaemonConnection.getInstance().request(request));
+                        if (!client.supported()) throw new IOException("Native network service is required");
+                        session = client.create(config.getId().toString());
+                        session.save(config.toJson());
+                    } else {
+                        // First install can precede daemon startup. The gate serializes
+                        // fresh read/save with a concurrent native ownership claim.
+                        NetworkConfigOwnership.legacyWrite(context.getFilesDir(), () -> {
+                            var fresh = new NetworkStore();
+                            if (!fresh.load(context)) throw new IOException("Cannot read network configuration");
+                            if (!fresh.isEmpty()) throw new IOException("Networks changed; reopen setup");
+                            fresh.add(config);
+                            if (!fresh.save(context)) throw new IOException("Cannot save preset network");
+                        });
+                        NetworkActions.syncToDaemon(config);
+                    }
+                }
+                activity.runOnUiThread(() -> {
+                    saving = false;
+                    created = true;
+                    if (!isAdded() || activity.isFinishing() || activity.isDestroyed()) return;
+                    Toast.makeText(activity, getString(R.string.setup_network_created, config.getName()), LENGTH_SHORT).show();
+                    activity.onStepCompleted();
+                });
+            } catch (Exception error) {
+                boolean uncertain = session != null && session.requiresReload();
+                Log.e(TAG, "Preset network was not confirmed", error);
+                activity.runOnUiThread(() -> {
+                    saving = false;
+                    reloadRequired = uncertain;
+                    if (isAdded() && !activity.isFinishing() && !activity.isDestroyed())
+                        Toast.makeText(activity, error.getMessage(), LENGTH_LONG).show();
+                });
+            }
+        });
     }
 }

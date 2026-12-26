@@ -33,7 +33,7 @@ public final class NativeSurfaceSource implements DisplaySource {
         provider = new DisplayProvider(surfaceView, guestWidth, guestHeight, displayBinderSupplier,
             connected -> mainHandler.post(() -> callbacks.onStateChanged(
                 connected ? State.CONNECTED : State.CONNECTING)),
-            config -> mainHandler.post(() -> callbacks.onContentSize(config.width, config.height)));
+            config -> mainHandler.post(() -> callbacks.onDisplayGeometry(config.width, config.height, config.rotation)));
     }
 
     /**
@@ -52,6 +52,21 @@ public final class NativeSurfaceSource implements DisplaySource {
     @Override
     public void setCursorListener(java.util.function.BiConsumer<Integer, Integer> listener) {
         provider.setCursorListener(listener == null ? null : listener::accept);
+    }
+
+    @Override
+    public boolean setQuarterTurns(int turns) {
+        return provider.setQuarterTurns(turns);
+    }
+
+    @Override
+    public void setOnQuarterTurnsRejected(java.util.function.Consumer<Integer> listener) {
+        provider.setOnQuarterTurnsRejected(listener);
+    }
+
+    /** Whether the picture is shown elsewhere (an external display); see DisplayProvider#setHeld. */
+    public void setHeld(boolean held) {
+        provider.setHeld(held);
     }
 
     @Override

@@ -18,7 +18,10 @@ import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 
+import java.util.Map;
+import java.util.WeakHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -68,6 +71,7 @@ final class DisplayProvider {
     private final Supplier<IBinder> binderProvider;
     private final Consumer<Boolean> onConnected;
     private final Consumer<DisplayConfig> onDisplayConfig;
+    private int rotation;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService executor =
@@ -82,8 +86,51 @@ final class DisplayProvider {
     private CursorPositionStream.Listener cursorListener;
     private SurfaceView cursorView;
     private boolean cursorSurfaceSent = false;
+    // Quarter turns clockwise the guest's picture is shown at (setQuarterTurns), and whether this
+    // crosvm can turn it at all (an older display backend has no setSurfaceTransform).
+    private int quarterTurns = 0;
+    private boolean transformSupported = true;
+    private Consumer<Integer> onQuarterTurnsRejected;
 
     private final IBinder.DeathRecipient deathRecipient;
+
+    /**
+     * Per display service (one per VM), the provider whose Surfaces crosvm has: index 0 the
+     * scanout, 1 the cursor.
+     *
+     * A console coming back is a new activity created before the one it replaces stops (the
+     * orientation flip on entry, a relaunch with CLEAR_TASK), so the old provider's
+     * surfaceDestroyed runs after the new one's setSurface. removeSurface names no Surface: from
+     * the old provider it took the new one away, and the screen kept its last frame while the
+     * guest ran on, until something re-created the Surface. Only the provider that sent the
+     * Surface crosvm holds may save its frame or remove it. Main thread only.
+     */
+    private static final Map<IBinder, DisplayProvider[]> surfaceOwners = new WeakHashMap<>();
+
+    private void ownSurface(@NonNull ICrosvmAndroidDisplayService svc, boolean forCursor) {
+        DisplayProvider[] owners = surfaceOwners.get(svc.asBinder());
+        if (owners == null) {
+            owners = new DisplayProvider[2];
+            surfaceOwners.put(svc.asBinder(), owners);
+        }
+        owners[forCursor ? 1 : 0] = this;
+    }
+
+    /** Whether this provider's Surface is the one crosvm holds; it stops being so either way. */
+    private boolean releaseSurface(@NonNull ICrosvmAndroidDisplayService svc, boolean forCursor) {
+        DisplayProvider[] owners = surfaceOwners.get(svc.asBinder());
+        if (owners == null || owners[forCursor ? 1 : 0] != this) return false;
+        owners[forCursor ? 1 : 0] = null;
+        return true;
+    }
+    /**
+     * Whether this console's picture is shown somewhere else -- an external display's provider
+     * holds crosvm's slots ({@code ExternalOutputService}). A held provider hands crosvm neither
+     * Surface and reads no cursor positions, and gives back what it held when it became so; its
+     * views stay laid out as the picture would be, a reference the user aims at. Main thread.
+     */
+    private boolean held;
+
     /** One binder hunt at a time: both the death path and surfaceCreated ask for one. */
     private final AtomicBoolean fetching = new AtomicBoolean();
 
@@ -140,7 +187,7 @@ final class DisplayProvider {
 
         var surface = mainView.getHolder().getSurface();
         if (surface != null && surface.isValid()) {
-            mainView.getHolder().setFixedSize(width, height);
+            applyFixedSize(mainView.getHolder());
             needsSend = true;
         }
         fetchBinder();
@@ -218,7 +265,8 @@ final class DisplayProvider {
             if (config != null && config.width > 0 && config.height > 0) {
                 width = config.width;
                 height = config.height;
-                mainView.getHolder().setFixedSize(width, height);
+                rotation = config.rotation;
+                applyFixedSize(mainView.getHolder());
                 onDisplayConfig.accept(config);
             }
         } catch (Exception e) {
@@ -227,6 +275,7 @@ final class DisplayProvider {
         // Attach the cursor position pipe, if anybody wants it. crosvm has always written guest
         // cursor moves to this fd; nothing ever read it, so the backend dropped them all.
         attachCursorStream();
+        sendTransform(displayService);
         if (cursorView != null) {
             trySendCursorSurface(cursorView.getHolder());
         }
@@ -262,19 +311,81 @@ final class DisplayProvider {
 
     // Main thread: apply a newly observed guest size. width/height stay main-thread-only.
     private void applyConfigIfChanged(@NonNull DisplayConfig config) {
-        if (config.width == width && config.height == height) return;
-        Log.i(TAG, fmt("guest display size changed %dx%d -> %dx%d",
-            width, height, config.width, config.height));
+        if (config.width == width && config.height == height && config.rotation == rotation) return;
+        Log.i(TAG, fmt("guest display %dx%d rotation %d -> %dx%d rotation %d",
+            width, height, rotation, config.width, config.height, config.rotation));
         width = config.width;
         height = config.height;
         // Keep the app-side buffer size in step with crosvm's setBuffersGeometry; guarded by
         // needsSend, so the layout-driven surfaceChanged this triggers won't re-send the surface.
-        mainView.getHolder().setFixedSize(width, height);
+        rotation = config.rotation;
+        applyFixedSize(mainView.getHolder());
         onDisplayConfig.accept(config);
     }
 
+    /**
+     * Show the guest's picture turned this many quarter turns clockwise (0-3). crosvm keeps queueing
+     * buffers of the guest's size and SurfaceFlinger turns them (setSurfaceTransform), so the guest
+     * sees nothing of it. A quarter or three-quarter turn makes the picture as wide as the guest is
+     * tall, and the Surface's requested size follows: BLASTBufferQueue drops a buffer whose turned
+     * size differs from it. Main thread. A crosvm without the call gets 0 back, and the listener set
+     * with {@link #setOnQuarterTurnsRejected} hears of it.
+     */
+    public boolean setQuarterTurns(int turns) {
+        int normalized = turns & 3;
+        if (normalized == quarterTurns) return true;
+        if (!transformSupported) {
+            if (onQuarterTurnsRejected != null) onQuarterTurnsRejected.accept(normalized);
+            return false;
+        }
+        quarterTurns = normalized;
+        applyFixedSize(mainView.getHolder());
+        if (displayService != null) sendTransform(displayService);
+        return quarterTurns == normalized;
+    }
+
+    public int getQuarterTurns() {
+        return quarterTurns;
+    }
+
+    public void setOnQuarterTurnsRejected(@Nullable Consumer<Integer> listener) {
+        onQuarterTurnsRejected = listener;
+    }
+
+    // The requested buffer size of the main Surface: the guest's, turned with the picture.
+    private void applyFixedSize(@NonNull SurfaceHolder holder) {
+        boolean sideways = DisplayTurns.sideways(DisplayTurns.combined(rotation, quarterTurns));
+        holder.setFixedSize(sideways ? height : width, sideways ? width : height);
+    }
+
+    // ANativeWindow's transform for a number of clockwise quarter turns.
+    private static int transformFor(int turns) {
+        switch (turns & 3) {
+            case 1: return 4;  // ANATIVEWINDOW_TRANSFORM_ROTATE_90
+            case 2: return 3;  // ANATIVEWINDOW_TRANSFORM_ROTATE_180
+            case 3: return 7;  // ANATIVEWINDOW_TRANSFORM_ROTATE_270
+            default: return 0; // ANATIVEWINDOW_TRANSFORM_IDENTITY
+        }
+    }
+
+    private void sendTransform(@NonNull ICrosvmAndroidDisplayService svc) {
+        int transform = transformFor(quarterTurns);
+        try {
+            svc.setSurfaceTransform(transform, false);
+            svc.setSurfaceTransform(transform, true);
+        } catch (Exception e) {
+            // An older crosvm: its binder has no such transaction ("Method ... is unimplemented").
+            Log.w(TAG, "setSurfaceTransform unavailable; the picture stays unturned", e);
+            transformSupported = false;
+            int rejected = quarterTurns;
+            quarterTurns = 0;
+            applyFixedSize(mainView.getHolder());
+            if (onQuarterTurnsRejected != null && rejected != 0) onQuarterTurnsRejected.accept(rejected);
+        }
+    }
+
     private void applyPendingSurface() {
-        if (displayService == null || !needsSend) return;
+        if (displayService == null || !needsSend || held) return;
         trySendSurface(mainView.getHolder());
     }
 
@@ -288,12 +399,14 @@ final class DisplayProvider {
         }
         try {
             svc.setSurface(surface, false);
+            ownSurface(svc, false);
             markSent();
         } catch (IllegalArgumentException e) {
             // KNOWN/BENIGN: the reference TerminalApp DisplayProvider documents that setSurface
             // throws IllegalArgumentException from the binder reply path even though crosvm DID
             // receive and configure the surface. Treat as delivered.
             Log.w(TAG, "setSurface: IllegalArgumentException (known/benign) - treating as delivered");
+            ownSurface(svc, false);
             markSent();
         } catch (Exception e) {
             Log.e(TAG, "setSurface failed", e);
@@ -317,13 +430,13 @@ final class DisplayProvider {
     private final class Callback implements SurfaceHolder.Callback {
         @Override
         public void surfaceCreated(@NonNull SurfaceHolder holder) {
-            holder.setFixedSize(width, height);
+            applyFixedSize(holder);
             needsSend = true; // fresh surface - send on next surfaceChanged
         }
 
         @Override
         public void surfaceChanged(@NonNull SurfaceHolder holder, int format, int w, int h) {
-            if (displayService == null || !needsSend) return;
+            if (displayService == null || !needsSend || held) return;
             trySendSurface(holder);
         }
 
@@ -332,6 +445,10 @@ final class DisplayProvider {
             needsSend = false;
             var svc = displayService;
             if (svc == null) return;
+            if (!releaseSurface(svc, false)) {
+                Log.i(TAG, "main surface destroyed after a newer console took the display; leaving it");
+                return;
+            }
             try {
                 svc.saveFrameForSurface(false);
                 hasSavedFrame = true;
@@ -358,7 +475,7 @@ final class DisplayProvider {
     }
 
     private void attachCursorStream() {
-        if (cursorListener == null || displayService == null || cursorStream != null) {
+        if (cursorListener == null || displayService == null || cursorStream != null || held) {
             return;
         }
         cursorStream = CursorPositionStream.attach(displayService, cursorListener);
@@ -412,6 +529,7 @@ final class DisplayProvider {
                 cursorSurfaceSent = false;
                 var svc = displayService;
                 if (svc == null) return;
+                if (!releaseSurface(svc, true)) return; // a newer console has the cursor plane
                 // Keep the last pointer image the same way the scanout keeps its last frame. A
                 // cursor surface that really did die (the activity left the foreground, or the
                 // death path bounced it) comes back empty otherwise, and nothing repaints it: only
@@ -434,16 +552,18 @@ final class DisplayProvider {
 
     private void trySendCursorSurface(@NonNull SurfaceHolder holder) {
         var svc = displayService;
-        if (svc == null || cursorSurfaceSent) return;
+        if (svc == null || cursorSurfaceSent || held) return;
         Surface surface = holder.getSurface();
         if (surface == null || !surface.isValid()) return;
         try {
             svc.setSurface(surface, true);
             cursorSurfaceSent = true;
+            ownSurface(svc, true);
             Log.i(TAG, "cursor surface delivered");
         } catch (IllegalArgumentException e) {
             // Same known/benign binder reply behaviour as the main surface.
             cursorSurfaceSent = true;
+            ownSurface(svc, true);
         } catch (Exception e) {
             Log.w(TAG, "setSurface(cursor) failed", e);
             return;
@@ -455,6 +575,50 @@ final class DisplayProvider {
                 Log.w(TAG, "drawSavedFrameForSurface(cursor) failed", e);
             }
         }
+    }
+
+    /**
+     * Show this console's picture here (false) or let another provider show it (true). Becoming
+     * held gives crosvm's slots back if this provider has them -- the scanout's frame saved first,
+     * so whoever takes the slot next starts from it -- and closes the cursor positions; ceasing to
+     * be held hands this provider's Surfaces over again, as a fresh session would.
+     */
+    void setHeld(boolean value) {
+        if (held == value) return;
+        held = value;
+        var svc = displayService;
+        if (held) {
+            if (svc != null && releaseSurface(svc, false)) {
+                try {
+                    svc.saveFrameForSurface(false);
+                    svc.removeSurface(false);
+                } catch (RemoteException e) {
+                    Log.w(TAG, "giving the scanout back failed", e);
+                }
+            }
+            if (svc != null && cursorSurfaceSent && releaseSurface(svc, true)) {
+                try {
+                    svc.removeSurface(true);
+                } catch (RemoteException e) {
+                    Log.w(TAG, "giving the cursor plane back failed", e);
+                }
+            }
+            cursorSurfaceSent = false;
+            if (cursorStream != null) {
+                cursorStream.close();
+                cursorStream = null;
+            }
+            var surface = mainView.getHolder().getSurface();
+            needsSend = surface != null && surface.isValid();
+            Log.i(TAG, "picture shown elsewhere; this console's surfaces held back");
+            return;
+        }
+        Log.i(TAG, "picture back on this console");
+        var surface = mainView.getHolder().getSurface();
+        if (surface != null && surface.isValid()) needsSend = true;
+        applyPendingSurface();
+        if (cursorView != null) trySendCursorSurface(cursorView.getHolder());
+        attachCursorStream();
     }
 
     void shutdown() {

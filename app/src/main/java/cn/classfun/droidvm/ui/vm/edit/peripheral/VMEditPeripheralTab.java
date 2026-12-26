@@ -29,6 +29,7 @@ import cn.classfun.droidvm.daemon.usb.UsbRules;
 import cn.classfun.droidvm.lib.daemon.DaemonConnection;
 import cn.classfun.droidvm.lib.store.base.DataItem;
 import cn.classfun.droidvm.lib.data.HostAudioDevices;
+import cn.classfun.droidvm.lib.store.vm.MotionSensors;
 import cn.classfun.droidvm.lib.store.vm.PeripheralType;
 import cn.classfun.droidvm.lib.store.vm.SerialBackend;
 import cn.classfun.droidvm.lib.store.vm.VMBackend;
@@ -43,6 +44,7 @@ import cn.classfun.droidvm.ui.vm.edit.VMEditActivity;
 import cn.classfun.droidvm.ui.vm.edit.base.VMEditBaseTab;
 import cn.classfun.droidvm.ui.vm.edit.base.VMEditTab;
 import cn.classfun.droidvm.ui.vm.edit.basic.VMEditBasicTab;
+import cn.classfun.droidvm.ui.vm.edit.graphics.VMEditGraphicsTab;
 import cn.classfun.droidvm.ui.vm.edit.peripheral.XhciBindingDiff.Row;
 import cn.classfun.droidvm.ui.widgets.container.CardItemListView;
 
@@ -67,6 +69,7 @@ public final class VMEditPeripheralTab extends VMEditBaseTab
     private CardItemListView listPeripherals;
     private CardItemListView listSerialPorts;
     private VMPeripheralEditAdapter adapter;
+    private VMSerialEditAdapter serialAdapter;
     /**
      * The VM's controller-id counter, carried across the edit.
      *
@@ -99,8 +102,11 @@ public final class VMEditPeripheralTab extends VMEditBaseTab
         adapter = listPeripherals.setAdapter(VMPeripheralEditAdapter.class);
         adapter.setMicPermissionGate(parent::ensureRecordAudioThen);
         adapter.setCameraPermissionGate(parent.getCameraPermission()::requireThen);
+        adapter.setLocationPermissionGate(parent.getLocationPermission()::requireThen);
+        adapter.setOnVpuPeripheralAdded(this::enableVpuForNewPeripheral);
         adapter.setXhciHost(this);
-        listSerialPorts.setAdapter(VMSerialEditAdapter.class);
+        serialAdapter = listSerialPorts.setAdapter(VMSerialEditAdapter.class);
+        serialAdapter.refreshUsbAcm();
         if (!parent.editMode) {
             var seed = DataItem.newObject();
             var peripherals = DataItem.newArray();
@@ -125,11 +131,55 @@ public final class VMEditPeripheralTab extends VMEditBaseTab
         // rows were last bound. The rules are deliberately not re-read -- that is a once-per-
         // session load, and reading it again here would throw away rows the user just added.
         if (adapter != null) adapter.refreshHostDevices();
+        if (serialAdapter != null) serialAdapter.refreshUsbAcm();
         loadHostDevices();
         // The master switch is the exception to that: it lives on the rules page, it is not a
         // row, and reading it back cannot lose an edit -- so the warning it drives is refreshed
         // rather than left at what it said when the editor opened.
         refreshUsbEnabled();
+    }
+
+    public void refreshUsbAcm() {
+        if (serialAdapter != null) serialAdapter.refreshUsbAcm();
+    }
+
+    /**
+     * Turns the VM's video acceleration on, because the row just added needs it.
+     *
+     * <p>A virtio-media camera is served out of the {@code media_host} pool the VPU switch buys,
+     * so a camera on a VM with the switch off is a row the daemon skips at boot. Rather than let
+     * someone configure that and find out from a log line, adding the row turns the switch on --
+     * and says so, because it is a setting on another tab that the user did not touch, and it
+     * costs memory. The switch is the graphics tab's own view: the tabs share no live config, so
+     * that widget is where the pending value lives until it is saved.</p>
+     */
+    private void enableVpuForNewPeripheral() {
+        try {
+            var graphics = (VMEditGraphicsTab) parent.getTab(VMEditTab.TAB_GRAPHICS);
+            if (!graphics.enableVpuForMediaDevice()) return;
+        } catch (Exception e) {
+            // Nothing to enable is not a reason to lose the peripheral that was just added.
+            Log.w(TAG, "could not turn the VPU switch on for a media peripheral", e);
+            return;
+        }
+        showHint(parent.getString(R.string.edit_vm_peripheral_camera_enabled_vpu));
+    }
+
+    /**
+     * Whether the unsaved peripheral rows carry a device that only exists with the VPU on.
+     *
+     * <p>Asked by the graphics tab, which is loaded first, so the list may not have rows yet:
+     * that is "no", not an error.</p>
+     */
+    public boolean hasVpuPeripheral() {
+        if (listPeripherals == null) return false;
+        var items = listPeripherals.getItems();
+        if (items == null) return false;
+        var wrapper = DataItem.newObject();
+        wrapper.set(VMXhciConfig.KEY_PERIPHERALS, items);
+        for (var peripheral : VMPeripheralConfig.listOf(wrapper))
+            if (peripheral.getType().needsVpu()) return true;
+        return false;
     }
 
     /** Whether the unsaved peripheral rows give the guest a host microphone. */
@@ -142,6 +192,8 @@ public final class VMEditPeripheralTab extends VMEditBaseTab
 
     @Override
     public void loadConfig(@NonNull VMConfig config) {
+        // Motion sensors set before they were a peripheral show up as their row.
+        MotionSensors.migrate(config.item);
         listPeripherals.setItems(
             config.item.opt(VMXhciConfig.KEY_PERIPHERALS, DataItem.newArray()));
         xhciNext = config.item.optLong(VMXhciConfig.KEY_NEXT, 0);
@@ -156,6 +208,30 @@ public final class VMEditPeripheralTab extends VMEditBaseTab
 
     @Override
     public boolean validateInput(@NonNull VMStore store) {
+        // The motion device is crosvm's, and crosvm has one: a second row (a hand-edited config;
+        // the add menu refuses one) would be a device that never exists.
+        int gyroscopes = 0;
+        for (var peripheral : VMPeripheralConfig.listOf(wrap()))
+            if (peripheral.getType() == PeripheralType.VIRTIO_GYROSCOPE) gyroscopes++;
+        if (gyroscopes > 0 && backend() != VMBackend.CROSVM)
+            return showValidateFailed(R.string.edit_vm_peripheral_gyroscope_crosvm_only);
+        if (gyroscopes > 1)
+            return showValidateFailed(R.string.edit_vm_peripheral_gyroscope_once);
+        // The GNSS receiver is one named virtio-console port, which only crosvm gets: a second
+        // row would be a second port of the same name.
+        int receivers = 0;
+        for (var peripheral : VMPeripheralConfig.listOf(wrap()))
+            if (peripheral.getType() == PeripheralType.VIRTIO_GNSS) receivers++;
+        if (receivers > 0 && backend() != VMBackend.CROSVM)
+            return showValidateFailed(R.string.edit_vm_peripheral_gnss_crosvm_only);
+        if (receivers > 1)
+            return showValidateFailed(R.string.edit_vm_peripheral_gnss_once);
+        // One vibrator: the phone has one motor, and crosvm's device is bound to one socket.
+        int vibrators = 0;
+        for (var peripheral : VMPeripheralConfig.listOf(wrap()))
+            if (peripheral.getType() == PeripheralType.VIRTIO_VIBRATOR) vibrators++;
+        if (vibrators > 1)
+            return showValidateFailed(R.string.edit_vm_peripheral_vibrator_once);
         // Two endpoints pointed at one host device in the same direction would open two AAudio
         // streams onto it: allowed by the platform, but never what someone meant to configure.
         // The direction is part of the identity, so a microphone and a speaker cannot collide.
@@ -202,6 +278,9 @@ public final class VMEditPeripheralTab extends VMEditBaseTab
         config.item.set(VMXhciConfig.KEY_PERIPHERALS,
             requireNonNull(listPeripherals.getItems()));
         config.item.set(VMSerialConfig.KEY, requireNonNull(listSerialPorts.getItems()));
+        // The row is the setting now; the VM-level switches it replaced must not outlive it.
+        config.item.remove(MotionSensors.LEGACY_KEY);
+        config.item.remove(MotionSensors.LEGACY_KEY_CORRECT);
         // Never below what the config already handed out: an id is only safe to mint once.
         config.item.set(VMXhciConfig.KEY_NEXT,
             Math.max(xhciNext, config.item.optLong(VMXhciConfig.KEY_NEXT, 0)));
@@ -428,7 +507,7 @@ public final class VMEditPeripheralTab extends VMEditBaseTab
                 // An entry that is not an object is one the daemon would refuse anyway; keeping
                 // it would only put the refusal on this page's save.
                 if (obj != null) rows.add(new Row(text(obj, "id"), text(obj, "port"),
-                    text(obj, "vm"), text(obj, "controller"), targetOf(obj)));
+                    text(obj, "vm"), text(obj, "controller"), targetOf(obj), text(obj, "class")));
             }
             out.put(layer, rows);
         }
@@ -463,6 +542,7 @@ public final class VMEditPeripheralTab extends VMEditBaseTab
             var obj = new JSONObject();
             if (row.id != null) obj.put("id", row.id);
             if (row.port != null) obj.put("port", row.port);
+            if (row.cls != null) obj.put("class", row.cls);
             if (row.vm != null) obj.put("vm", row.vm);
             if (row.controller != null) obj.put("controller", row.controller);
             // Always written, the way the daemon writes it: a row this page is only passing

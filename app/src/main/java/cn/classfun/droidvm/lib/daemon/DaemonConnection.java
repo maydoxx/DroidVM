@@ -3,7 +3,6 @@
 // Additional permissions apply; see ADDITIONAL-PERMISSIONS in the repository root.
 package cn.classfun.droidvm.lib.daemon;
 
-import static cn.classfun.droidvm.lib.daemon.DaemonHelper.getPortFile;
 import static cn.classfun.droidvm.lib.daemon.Protocol.IPC_REQUEST_TIMEOUT_MS;
 import static cn.classfun.droidvm.lib.utils.StringUtils.fmt;
 import static cn.classfun.droidvm.lib.utils.ThreadUtils.threadSleep;
@@ -15,7 +14,6 @@ import androidx.annotation.NonNull;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-import java.io.File;
 import java.io.IOException;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -82,11 +80,20 @@ public final class DaemonConnection {
         listeners.remove(listener);
     }
 
-    public void connect() {
+    /**
+     * Connects now: starts the loop, or wakes it from its retry wait. A loop that already holds
+     * a connection is left alone. After a launch the loop usually finds the new port file on its
+     * own just as DaemonHelper calls this, and interrupting it then aborted the session's first
+     * requests (hash check, app config) and replayed disconnected/connected to every listener.
+     */
+    public synchronized void connect() {
         consecutiveFailures.set(0);
         if (connectionThread == null || !running) {
             ensureRunning();
-        } else try {
+            return;
+        }
+        if (client != null && client.isConnected()) return;
+        try {
             connectionThread.interrupt();
         } catch (Exception ignored) {
         }
@@ -162,12 +169,11 @@ public final class DaemonConnection {
 
     private void waitForPortFile() {
         if (!running) return;
-        var file = new File(getPortFile());
-        if (!file.exists())
+        if (!DaemonHelper.hasPortFile())
             Log.i(TAG, "Waiting for daemon port file...");
-        while (running && !file.exists())
+        while (running && !DaemonHelper.hasPortFile())
             threadSleep(300);
-        if (file.exists())
+        if (DaemonHelper.hasPortFile())
             Log.i(TAG, "Daemon port file found");
     }
 
@@ -180,7 +186,16 @@ public final class DaemonConnection {
             try {
                 waitForPortFile();
                 newClient.connect(DaemonHelper.readPort());
-                client = newClient;
+                synchronized (this) {
+                    client = newClient;
+                    // A connect() that raced this attempt asked for exactly this connection; its
+                    // interrupt must not abort authentication or the listeners' first requests.
+                    // disconnect() clears running first, and its interrupt still ends the loop.
+                    if (running) {
+                        //noinspection ResultOfMethodCallIgnored
+                        Thread.interrupted();
+                    }
+                }
                 Log.i(TAG, "Connected to daemon");
                 if (!authenticate(newClient)) {
                     Log.e(TAG, "Authentication failed, disconnecting");

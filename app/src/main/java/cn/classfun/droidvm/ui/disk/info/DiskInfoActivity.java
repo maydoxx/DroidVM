@@ -30,6 +30,7 @@ import java.util.List;
 import java.util.UUID;
 
 import cn.classfun.droidvm.R;
+import cn.classfun.droidvm.lib.ui.SectionRail;
 import cn.classfun.droidvm.lib.store.disk.DiskConfig;
 import cn.classfun.droidvm.lib.store.disk.DiskStore;
 import cn.classfun.droidvm.lib.ui.SwipeableTabActivity;
@@ -54,6 +55,8 @@ public final class DiskInfoActivity extends SwipeableTabActivity {
     public JSONArray backingChain;
     public JSONArray snapshots;
     public String rawText;
+    @Nullable
+    public DiskGuestOsDetector.Result guestOs;
 
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
@@ -79,6 +82,11 @@ public final class DiskInfoActivity extends SwipeableTabActivity {
         store = new DiskStore();
         store.load(this);
         config = store.findById(diskId);
+        if (config == null) {
+            // A restored detail page can outlive its disk registration.
+            finish();
+            return;
+        }
         setupTabs();
     }
 
@@ -124,6 +132,7 @@ public final class DiskInfoActivity extends SwipeableTabActivity {
             public void onTabReselected(TabLayout.Tab tab) {
             }
         });
+        this.<SectionRail>findViewById(R.id.section_rail).bind(tabLayout);
     }
 
     @Override
@@ -155,7 +164,7 @@ public final class DiskInfoActivity extends SwipeableTabActivity {
     @Override
     protected void onResume() {
         super.onResume();
-        reloadConfig();
+        if (!isFinishing()) reloadConfig();
     }
 
     public void reloadData() {
@@ -165,12 +174,14 @@ public final class DiskInfoActivity extends SwipeableTabActivity {
     private void reloadConfig() {
         runOnPool(() -> {
             store.load(this);
-            config = store.findById(diskId);
+            var current = store.findById(diskId);
             runOnUiThread(() -> {
-                if (config == null) {
+                if (isFinishing() || isDestroyed()) return;
+                if (current == null) {
                     finish();
                     return;
                 }
+                config = current;
                 collapsingToolbar.setTitle(config.getName());
                 tabs.forEach(DiskInfoBaseTab::onConfigLoaded);
                 loadImageDetails();
@@ -214,15 +225,18 @@ public final class DiskInfoActivity extends SwipeableTabActivity {
             } catch (Exception e) {
                 Log.w(TAG, "Failed to get raw image info", e);
             }
+            DiskGuestOsDetector.Result detectedOs = DiskGuestOsDetector.detect(fullPath);
             final JSONObject info = jsonInfo;
             final JSONArray chain = chainArray;
             final String raw = rawOutput;
+            final DiskGuestOsDetector.Result finalGuestOs = detectedOs;
             mainHandler.post(() -> {
-                if (isFinishing()) return;
+                if (isFinishing() || isDestroyed()) return;
                 imageInfo = info;
                 backingChain = chain;
                 snapshots = info != null ? info.optJSONArray("snapshots") : null;
                 rawText = raw;
+                guestOs = finalGuestOs;
                 tabs.forEach(DiskInfoBaseTab::onDataLoaded);
             });
         });

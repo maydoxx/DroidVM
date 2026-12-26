@@ -4,7 +4,7 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent">
 
-    <androidx.core.widget.NestedScrollView
+    <cn.classfun.droidvm.lib.ui.ReadableScrollView
         android:id="@+id/rv_list"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
@@ -32,6 +32,19 @@
                     android:text="@string/settings_language_title" />
 
                 <cn.classfun.droidvm.ui.widgets.row.TextRowWidget
+                    android:id="@+id/item_execution_mode"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:icon="@drawable/ic_cellphone_cog"
+                    android:subtitle="@string/execution_mode_root"
+                    android:text="@string/settings_execution_mode_title" />
+
+                <cn.classfun.droidvm.ui.widgets.row.TextRowWidget
+                    android:id="@+id/item_webui" android:layout_width="match_parent"
+                    android:layout_height="wrap_content" android:icon="@drawable/ic_language"
+                    android:text="@string/webui_title" android:subtitle="@string/webui_summary" />
+
+                <cn.classfun.droidvm.ui.widgets.row.TextRowWidget
                     android:id="@+id/item_hugepage_reserve"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -55,6 +68,15 @@
                 android:title="@string/settings_category_vm"
                 app:cc_collapsible="false">
 
+                <cn.classfun.droidvm.ui.widgets.row.TextRowWidget
+                    android:id="@+id/item_host_preferences"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:icon="@drawable/ic_memory"
+                    android:visibility="gone"
+                    android:text="@string/menu_refresh"
+                    android:subtitle="@string/settings_host_preferences_loading" />
+
                 <cn.classfun.droidvm.ui.widgets.row.SwitchRowWidget
                     android:id="@+id/item_vm_auto_console"
                     android:layout_width="match_parent"
@@ -70,6 +92,23 @@
                     android:icon="@drawable/ic_logs"
                     android:subtitle="@string/settings_vm_clear_logs_before_start_summary"
                     android:text="@string/settings_vm_clear_logs_before_start_title" />
+
+                <cn.classfun.droidvm.ui.widgets.row.SwitchRowWidget
+                    android:id="@+id/item_vm_hugepage_auto_reserve"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:icon="@drawable/ic_card_multiple"
+                    android:subtitle="@string/settings_vm_hugepage_auto_reserve_summary"
+                    android:text="@string/settings_vm_hugepage_auto_reserve_title" />
+
+                <cn.classfun.droidvm.ui.widgets.row.TextRowWidget
+                    android:id="@+id/item_disk_defaults"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:icon="@drawable/ic_wand"
+                    android:visibility="gone"
+                    android:text="@string/menu_refresh"
+                    android:subtitle="@string/settings_host_preferences_loading" />
 
                 <cn.classfun.droidvm.ui.widgets.row.TextRowWidget
                     android:id="@+id/item_vm_optimize_compression"
@@ -117,6 +156,30 @@
                     android:icon="@drawable/ic_cpu"
                     android:subtitle="@string/settings_cpu_affinity_all_cores"
                     android:text="@string/settings_cpu_affinity_title" />
+
+                <cn.classfun.droidvm.ui.widgets.row.TextRowWidget
+                    android:id="@+id/item_windows_image_create"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:icon="@drawable/ic_key_windows"
+                    android:subtitle="@string/windows_create_summary"
+                    android:text="@string/windows_create_title" />
+
+                <cn.classfun.droidvm.ui.widgets.row.TextRowWidget
+                    android:id="@+id/item_windows_disk_service"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:icon="@drawable/ic_tune"
+                    android:subtitle="@string/windows_service_summary"
+                    android:text="@string/windows_service_title" />
+
+                <cn.classfun.droidvm.ui.widgets.row.TextRowWidget
+                    android:id="@+id/item_windows_bcd_editor"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:icon="@drawable/ic_code"
+                    android:subtitle="@string/windows_bcd_editor_subtitle"
+                    android:text="@string/windows_bcd_editor_title" />
 
             </cn.classfun.droidvm.ui.widgets.container.CollapsibleContainer>
 
@@ -250,6 +313,6 @@
 
         </LinearLayout>
 
-    </androidx.core.widget.NestedScrollView>
+    </cn.classfun.droidvm.lib.ui.ReadableScrollView>
 
 </FrameLayout>
